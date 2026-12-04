@@ -2897,7 +2897,6 @@
           grid-auto-rows: minmax(150px, auto);
           flex: none;
           }
-          .cryptotool-result { min-height: 160px; }
           }
 
           .storage-panel {
