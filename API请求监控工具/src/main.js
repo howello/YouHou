@@ -1,4 +1,5 @@
   // 清空历史记录
+  //测试版本新增
   function clearHistory() {
     requestHistory = [];
     consoleLogs = []; // 清空控制台日志
