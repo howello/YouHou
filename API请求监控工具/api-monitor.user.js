@@ -5079,12 +5079,16 @@
       if (hit && hit.payload.nonce) fillCryptoToolSession(null, hit.payload.nonce);
     }
 
-    setCryptoToolStatus(
-      result.mode === "decrypt"
-        ? "解密成功。响应体解密需要同一个请求的 timestamp 与会话密钥（已自动带入）。"
-        : "加密成功。密文为请求信封 JSON，可直接用于抓包对比或接口调试。",
-      "ok"
-    );
+    let okText;
+    if (result.mode === "encrypt") {
+      okText = "加密成功。密文为请求信封 JSON，可直接用于抓包对比或接口调试。";
+    } else if (result.format === "envelope") {
+      okText =
+        "解密成功。已缓存该请求的 timestamp 与会话密钥，可直接粘贴对应响应体继续解。";
+    } else {
+      okText = "解密成功。";
+    }
+    setCryptoToolStatus(okText, "ok");
   }
 
   // 绑定加解密 Tab 的交互（只在窗口初始化时调用一次）
