@@ -159,9 +159,9 @@
       cryptoToolRefs.requestInput.value.trim()
     );
     setCryptoToolStatus(
-      "请求解密成功。timestamp=" +
+      "请求解密成功（timestamp=" +
         r.session.timestamp +
-        " 已记录，可用于解对应返回体。",
+        "）。解对应返回体时，请保留左侧请求密文不要清空。",
       "ok"
     );
   }
