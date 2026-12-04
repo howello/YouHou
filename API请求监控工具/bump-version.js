@@ -59,7 +59,8 @@ function main() {
     process.exit(1);
   }
 
-  const headerText = fs.readFileSync(HEADER, "utf8");
+  // 统一换行符为 LF，避免 Windows 上写出 CRLF 与 CI 产生差异
+  const headerText = fs.readFileSync(HEADER, "utf8").replace(/\r\n/g, "\n");
   const curRaw = readVersion(headerText);
   const prevRaw = readHeadVersion();
   const cur = parseVersion(curRaw);
@@ -78,7 +79,7 @@ function main() {
 
   // 只替换 @version 那一行，保留文件其余内容与换行风格
   const updated = headerText.replace(/(@version\s+)[\w.\-]+/, `$1${next}`);
-  fs.writeFileSync(HEADER, updated, "utf8");
+  fs.writeFileSync(HEADER, updated.replace(/\r\n/g, "\n"), "utf8");
 
   console.log(`✓ 版本 ${curRaw || "-"} → ${next}` + (prevRaw ? `（HEAD ${prevRaw}）` : ""));
 
