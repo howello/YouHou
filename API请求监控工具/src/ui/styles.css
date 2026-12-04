@@ -830,7 +830,7 @@
           .cryptotool-env.is-test { background: #f0f7ff; border-color: #dbeafe; color: #1d4ed8; }
           .cryptotool-env.is-prod { background: #fff8e6; border-color: #f5e0b0; color: #a16207; }
           .cryptotool-grid {
-            flex: 3;
+            flex: 1;
             min-height: 0;
             display: grid;
             grid-template-columns: 1fr 1fr;
@@ -872,6 +872,7 @@
           .cryptotool-badge.is-encrypt { background: #fff4e5; color: #b45309; }
           .cryptotool-badge.is-decrypt { background: #ecfdf3; color: #15803d; }
           .cryptotool-badge.is-failed { background: #fef2f2; color: #b91c1c; }
+          .cryptotool-badge.is-stale { background: #f1f5f9; color: #94a3b8; }
           .cryptotool-col-head .cryptotool-btn { margin-left: auto; }
           .cryptotool-textarea {
             flex: 1;
@@ -897,6 +898,7 @@
             flex-wrap: wrap;
             padding: 8px 10px;
             border-top: 1px solid #eef3f9;
+            border-bottom: 1px solid #eef3f9;
             background: #fff;
             flex-shrink: 0;
           }
@@ -904,30 +906,20 @@
             font-size: 10.5px;
             color: #a1a1aa;
           }
-          .cryptotool-result {
-            flex: 2;
-            min-height: 0;
-            display: flex;
-            flex-direction: column;
-            background: #f8fafc;
-            border: 1px solid #e8eef5;
-            border-radius: 10px;
-            overflow: hidden;
+          /* 明文块：与输入块同列，浅色底区分 */
+          .cryptotool-col-head.result-head {
+            border-top: 1px solid #e8eef5;
+            background: #f4f9ff;
           }
-          .cryptotool-result .cryptotool-col-head {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            padding: 7px 10px;
-            border-bottom: 1px solid #eef3f9;
-            background: #fff;
-            flex-shrink: 0;
+          .cryptotool-col-head.result-head .cryptotool-col-title {
+            flex: 1;
           }
-          .cryptotool-result .cryptotool-col-head .cryptotool-btn.small {
+          .cryptotool-col-head.result-head .cryptotool-btn.small {
             margin-left: 0;
           }
-          .cryptotool-result .cryptotool-col-head .cryptotool-btn.small:first-of-type {
-            margin-left: auto;
+          .cryptotool-textarea.output {
+            min-height: 100px;
+            border-top: 1px dashed #e2e8f0;
           }
           .cryptotool-toolbar {
             display: flex;

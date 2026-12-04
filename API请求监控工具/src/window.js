@@ -260,10 +260,10 @@
             <div id="cryptotool-env" class="cryptotool-env is-test"></div>
 
             <div class="cryptotool-grid">
-              <!-- 左：请求 -->
+              <!-- 左：请求（输入 → 明文） -->
               <div class="cryptotool-col">
                 <div class="cryptotool-col-head">
-                  <span class="cryptotool-col-title">请求</span>
+                  <span class="cryptotool-col-title">请求密文</span>
                   <span id="cryptotool-request-badge" class="cryptotool-badge">待输入</span>
                 </div>
                 <textarea
@@ -271,18 +271,32 @@
                   class="cryptotool-textarea"
                   spellcheck="false"
                   autocomplete="off"
-                  placeholder="请求密文：粘贴请求信封 JSON（version / timestamp / encKey / nonce / encData）&#10;或输入明文后点「加密为密文」&#10;&#10;Ctrl+Enter 解密"
+                  placeholder="粘贴请求信封 JSON（version / timestamp / encKey / nonce / encData）&#10;或输入明文后点「加密为密文」&#10;&#10;Ctrl+Enter 解密"
                 ></textarea>
                 <div class="cryptotool-col-foot">
                   <button id="cryptotool-request-decrypt" class="cryptotool-btn primary">解密请求</button>
                   <button id="cryptotool-request-encrypt" class="cryptotool-btn">加密为密文</button>
                 </div>
+
+                <div class="cryptotool-col-head result-head">
+                  <span id="cryptotool-request-result-title" class="cryptotool-col-title">请求明文</span>
+                  <span id="cryptotool-request-result-badge" class="cryptotool-badge"></span>
+                  <button id="cryptotool-request-copy" class="cryptotool-btn ghost small">复制</button>
+                  <button id="cryptotool-request-swap" class="cryptotool-btn ghost small">→ 输入</button>
+                </div>
+                <textarea
+                  id="cryptotool-request-output"
+                  class="cryptotool-textarea output"
+                  spellcheck="false"
+                  readonly
+                  placeholder="请求解密后的明文（加密时显示信封密文）"
+                ></textarea>
               </div>
 
-              <!-- 右：返回 -->
+              <!-- 右：返回（请求 + 返回 → 明文） -->
               <div class="cryptotool-col">
                 <div class="cryptotool-col-head">
-                  <span class="cryptotool-col-title">返回</span>
+                  <span class="cryptotool-col-title">返回密文</span>
                   <span id="cryptotool-response-badge" class="cryptotool-badge">待输入</span>
                 </div>
                 <textarea
@@ -290,7 +304,7 @@
                   class="cryptotool-textarea"
                   spellcheck="false"
                   autocomplete="off"
-                  placeholder="返回密文：粘贴响应体 / 响应内层（含 nonce + encData）&#10;&#10;需先填写左侧「请求」密文才能解密&#10;Ctrl+Enter 解密"
+                  placeholder="粘贴响应体 / 响应内层（含 nonce + encData）&#10;&#10;需左侧同时有「请求密文」才能解密&#10;Ctrl+Enter 解密"
                 ></textarea>
                 <div class="cryptotool-col-foot">
                   <button id="cryptotool-response-decrypt" class="cryptotool-btn primary">
@@ -298,24 +312,21 @@
                   </button>
                   <span class="cryptotool-hint-inline">返回复用请求的会话密钥</span>
                 </div>
-              </div>
-            </div>
 
-            <!-- 结果 -->
-            <div class="cryptotool-result">
-              <div class="cryptotool-col-head">
-                <span class="cryptotool-col-title">结果</span>
-                <span id="cryptotool-result-badge" class="cryptotool-badge"></span>
-                <button id="cryptotool-copy" class="cryptotool-btn ghost small">复制</button>
-                <button id="cryptotool-swap" class="cryptotool-btn ghost small">结果 → 请求</button>
+                <div class="cryptotool-col-head result-head">
+                  <span class="cryptotool-col-title">返回明文</span>
+                  <span id="cryptotool-response-result-badge" class="cryptotool-badge"></span>
+                  <button id="cryptotool-response-copy" class="cryptotool-btn ghost small">复制</button>
+                  <button id="cryptotool-response-swap" class="cryptotool-btn ghost small">→ 输入</button>
+                </div>
+                <textarea
+                  id="cryptotool-response-output"
+                  class="cryptotool-textarea output"
+                  spellcheck="false"
+                  readonly
+                  placeholder="返回解密后的明文"
+                ></textarea>
               </div>
-              <textarea
-                id="cryptotool-output"
-                class="cryptotool-textarea output"
-                spellcheck="false"
-                readonly
-                placeholder="结果显示在这里"
-              ></textarea>
             </div>
 
             <div id="cryptotool-status" class="cryptotool-status" style="display: none"></div>
