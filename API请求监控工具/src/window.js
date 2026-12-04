@@ -182,6 +182,7 @@
           <div class="tab" id="localstorage-tab">LocalStorage</div>
           <div class="tab" id="sessionstorage-tab">SessionStorage</div>
           <div class="tab" id="cookie-tab">Cookie</div>
+          <div class="tab" id="cryptotool-tab">加解密工具</div>
         </div>
         <div class="main-content">
           <div id="api-panel">
@@ -242,6 +243,85 @@
             </div>
             <div id="cookie-content" class="storage-body"></div>
           </div>
+          <div id="cryptotool-panel" class="cryptotool-panel">
+            <div class="cryptotool-header">
+              <div class="cryptotool-title">
+                <span class="cryptotool-icon">🔐</span>
+                <div>
+                  <h3>加解密工具</h3>
+                  <div class="cryptotool-sub">输入明文加密为信封密文，输入密文解密为明文</div>
+                </div>
+              </div>
+              <div class="cryptotool-actions">
+                <button id="cryptotool-clear" class="cryptotool-btn ghost">清空</button>
+              </div>
+            </div>
+
+            <div id="cryptotool-env" class="cryptotool-env is-test"></div>
+
+            <div class="cryptotool-grid">
+              <div class="cryptotool-col">
+                <div class="cryptotool-col-head">
+                  <span class="cryptotool-col-title">输入</span>
+                  <span id="cryptotool-input-badge" class="cryptotool-badge">自动识别</span>
+                </div>
+                <textarea
+                  id="cryptotool-input"
+                  class="cryptotool-textarea"
+                  spellcheck="false"
+                  autocomplete="off"
+                  placeholder="粘贴请求信封 JSON / 响应体 / 明文 JSON / 普通文本…&#10;&#10;Ctrl+Enter 执行"
+                ></textarea>
+              </div>
+
+              <div class="cryptotool-col">
+                <div class="cryptotool-col-head">
+                  <span class="cryptotool-col-title">结果</span>
+                  <span id="cryptotool-result-badge" class="cryptotool-badge"></span>
+                  <button id="cryptotool-copy" class="cryptotool-btn ghost small">复制</button>
+                </div>
+                <textarea
+                  id="cryptotool-output"
+                  class="cryptotool-textarea output"
+                  spellcheck="false"
+                  readonly
+                  placeholder="结果显示在这里"
+                ></textarea>
+              </div>
+            </div>
+
+            <div class="cryptotool-toolbar">
+              <button id="cryptotool-run" class="cryptotool-btn primary">加密 / 解密</button>
+              <button id="cryptotool-swap" class="cryptotool-btn">结果 → 输入</button>
+              <span id="cryptotool-status" class="cryptotool-status" style="display: none"></span>
+            </div>
+
+            <details id="cryptotool-advanced" class="cryptotool-advanced">
+              <summary>响应体解密参数（可选 · 解密请求信封后自动带入）</summary>
+              <div class="cryptotool-adv-grid">
+                <label>
+                  请求 timestamp
+                  <input id="cryptotool-timestamp" type="text" placeholder="如 1730000000000" />
+                </label>
+                <label>
+                  协议版本
+                  <input id="cryptotool-version" type="text" placeholder="2.0" />
+                </label>
+                <label>
+                  会话密钥 sessionKey（32 字节 Base64）
+                  <input id="cryptotool-sessionkey" type="text" placeholder="先解密请求信封可自动带入" />
+                </label>
+                <label>
+                  nonce（12 字节 Base64，仅解裸 Base64 时需填）
+                  <input id="cryptotool-nonce" type="text" placeholder="可选" />
+                </label>
+              </div>
+              <div class="cryptotool-adv-hint">
+                解密响应体时，AAD 为 <code>版本|请求timestamp|RES</code>，会话密钥复用该请求的 encKey。
+                先粘贴一次对应的请求信封并解密，脚本会缓存 timestamp 与 sessionKey。
+              </div>
+            </details>
+          </div>
         </div>
         <div id="api-detail-mask"></div>
         <div id="api-detail-panel">
@@ -291,6 +371,8 @@
       const sessionstorageTab =
         monitorWindow.document.getElementById("sessionstorage-tab");
       const cookieTab = monitorWindow.document.getElementById("cookie-tab");
+      const cryptotoolTab =
+        monitorWindow.document.getElementById("cryptotool-tab");
       const refreshLocalstorage = monitorWindow.document.getElementById(
         "refresh-localstorage"
       );
@@ -326,6 +408,12 @@
         cookieTab.addEventListener("click", function () {
           switchTab("cookie");
         });
+      if (cryptotoolTab)
+        cryptotoolTab.addEventListener("click", function () {
+          switchTab("cryptotool");
+        });
+      // 加解密工具：绑定输入/按钮事件
+      initCryptoToolTab();
       // 控制台筛选：类型按钮 + 搜索框
       const filterBar = monitorWindow.document.getElementById("console-filters");
       if (filterBar) {

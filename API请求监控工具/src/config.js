@@ -131,11 +131,10 @@
     return "test";
   }
 
-  // 已配置且解析成功的私钥列表（按猜测环境优先排序）
+  // 已配置且解析成功的私钥列表（按猜测环境优先排序，忽略「自动解密」开关）
   // 返回 [{ env, label, key }]
-  function listAvailableSigners(preferredEnv) {
+  function listConfiguredSigners(preferredEnv) {
     const cfg = getDecryptConfig();
-    if (!cfg.autoDecrypt) return [];
     if (!cryptoState.envs.test.priv && !cryptoState.envs.prod.priv) {
       if (cfg.testPrivateKey || cfg.prodPrivateKey) applyDecryptConfig(cfg);
     }
@@ -148,6 +147,13 @@
       }
     });
     return out;
+  }
+
+  // 详情页自动解密用：受「自动解密」开关约束
+  function listAvailableSigners(preferredEnv) {
+    const cfg = getDecryptConfig();
+    if (!cfg.autoDecrypt) return [];
+    return listConfiguredSigners(preferredEnv);
   }
 
   // 是否至少有一把可用私钥

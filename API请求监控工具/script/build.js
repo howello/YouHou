@@ -31,6 +31,7 @@ const ORDER = [
   "window.js",      // 状态图标 + 监控窗口 HTML/CSS/事件
   "ui/base.js",     // 详情抽屉开关、标签页、存储面板
   "ui/settings.js", // 设置面板（密钥配置）
+  "ui/cryptotool.js", // 加解密工具 Tab（手动加解密）
   "capture.js",     // fetch / XHR 拦截
   "list.js",        // 历史持久化 + 请求列表
   "detail.js",      // 详情抽屉（三按钮、概要卡、标签页、JSON 树）

@@ -31,6 +31,8 @@
     const sessionStorageTab =
       monitorWindow.document.getElementById("sessionstorage-tab");
     const cookieTab = monitorWindow.document.getElementById("cookie-tab");
+    const cryptoToolTab =
+      monitorWindow.document.getElementById("cryptotool-tab");
 
     const apiList = monitorWindow.document.getElementById("api-request-list");
     const consolePanel = monitorWindow.document.getElementById("console-panel");
@@ -40,21 +42,18 @@
       "sessionstorage-panel"
     );
     const cookiePanel = monitorWindow.document.getElementById("cookie-panel");
+    const cryptoToolPanel =
+      monitorWindow.document.getElementById("cryptotool-panel");
     const apiPanel = apiList ? apiList.parentElement : null;
 
     // 重置所有标签和面板
-    apiTab.classList.remove("active");
-    consoleTab.classList.remove("active");
-    localStorageTab.classList.remove("active");
-    sessionStorageTab.classList.remove("active");
-    cookieTab.classList.remove("active");
+    [apiTab, consoleTab, localStorageTab, sessionStorageTab, cookieTab, cryptoToolTab]
+      .forEach((el) => el && el.classList.remove("active"));
 
     // 隐藏所有面板
     if (apiPanel) apiPanel.style.display = "none";
-    consolePanel.style.display = "none";
-    localStoragePanel.style.display = "none";
-    sessionStoragePanel.style.display = "none";
-    cookiePanel.style.display = "none";
+    [consolePanel, localStoragePanel, sessionStoragePanel, cookiePanel, cryptoToolPanel]
+      .forEach((el) => el && (el.style.display = "none"));
 
     // 根据标签名显示对应内容
     if (tabName === "api") {
@@ -77,6 +76,10 @@
       cookieTab.classList.add("active");
       cookiePanel.style.display = "flex";
       updateCookieDisplay();
+    } else if (tabName === "cryptotool") {
+      cryptoToolTab.classList.add("active");
+      cryptoToolPanel.style.display = "flex";
+      updateCryptoToolEnvBadge();
     }
   }
 

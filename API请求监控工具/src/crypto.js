@@ -477,9 +477,8 @@
     return out;
   }
 
-  // RSA-OAEP-SHA256 加密（使用公钥 SPKI）
-  function rsaOaepSha256Encrypt(messageBytes, pubSpki) {
-    const { n, k } = rsaPublicKeyModulusFromSpki(pubSpki.der || pubSpki);
+  // RSA-OAEP-SHA256 加密核心（n / k 来自公钥模数）
+  function rsaOaepEncryptCore(messageBytes, n, k) {
     const hLen = 32;
     if (messageBytes.length > k - 2 * hLen - 2) {
       throw new Error("明文过长，无法用该 RSA 密钥加密");
@@ -508,6 +507,12 @@
     const e = 65537n;
     const c = bigIntModPow(m, e, n);
     return bigIntToFixedBytes(c, k);
+  }
+
+  // RSA-OAEP-SHA256 加密（使用公钥 SPKI）
+  function rsaOaepSha256Encrypt(messageBytes, pubSpki) {
+    const { n, k } = rsaPublicKeyModulusFromSpki(pubSpki.der || pubSpki);
+    return rsaOaepEncryptCore(messageBytes, n, k);
   }
 
   // ---- 会话与信封 ----
