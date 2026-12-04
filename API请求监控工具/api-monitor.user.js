@@ -29,7 +29,7 @@
   // 列表/控制台 DOM 显示上限（内存历史另计）
   const REQUEST_LIST_VIEW_MAX = 50;
   const CONSOLE_VIEW_MAX = 200;
-  const CONSOLE_MEM_MAX = 500;
+  const CONSOLE_MEM_MAX = 800;
   // 历史落盘 debounce 与大 body 截断（仅磁盘；内存保留完整 body）
   const HISTORY_PERSIST_DEBOUNCE_MS = 800;
   const BODY_PERSIST_MAX_CHARS = 51200;
