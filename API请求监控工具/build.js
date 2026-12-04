@@ -85,18 +85,25 @@ function render() {
   };
 }
 
+// 统一输出 LF：Windows 与 Linux(CI) 产物保持一致，避免纯换行差异
+function toLf(text) {
+  return text.replace(/\r\n/g, "\n");
+}
+
 function write() {
   const r = render();
-  fs.writeFileSync(OUT_USER, r.user, "utf8");
-  fs.writeFileSync(OUT_META, r.meta, "utf8");
+  fs.writeFileSync(OUT_USER, toLf(r.user), "utf8");
+  fs.writeFileSync(OUT_META, toLf(r.meta), "utf8");
   const kb = (Buffer.byteLength(r.user, "utf8") / 1024).toFixed(1);
   console.log(`✓ v${r.version}  api-monitor.user.js  ${kb} KB`);
 }
 
 function check() {
   const r = render();
-  const cur = fs.existsSync(OUT_USER) ? fs.readFileSync(OUT_USER, "utf8") : "";
-  if (cur !== r.user) {
+  const cur = fs.existsSync(OUT_USER)
+    ? toLf(fs.readFileSync(OUT_USER, "utf8"))
+    : "";
+  if (cur !== toLf(r.user)) {
     console.error("✗ 产物与源码不一致，请执行：node build.js");
     process.exit(1);
   }
