@@ -10,7 +10,10 @@ on:
       - "API请求监控工具/src/**"
       - "API请求监控工具/build.js"
       - "API请求监控工具/backup.js"
+      - "API请求监控工具/bump-version.js"
       - "API请求监控工具/package.json"
+      - "API请求监控工具/.gitattributes"
+      - ".gitattributes"
       - ".github/workflows/build-userscript.yml"
   workflow_dispatch: {} # 支持手动触发
 
