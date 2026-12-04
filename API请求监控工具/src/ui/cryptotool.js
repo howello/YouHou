@@ -1,52 +1,13 @@
   // ========== 加解密工具 Tab ==========
-  // 手动输入明文 → 加密为密文（请求信封 JSON）；输入密文 → 解密为明文。
-  // 密文支持：请求信封 JSON、响应体（含 encData）、单独 encData（需 advanced 参数）。
-  // 该 Tab 属于「手动操作」，不受设置里的「自动解密」开关影响。
+  // 两个场景分开：
+  //   请求：可直接解密（信封自带 encKey/nonce/timestamp）；也可把明文加密为信封。
+  //   返回：必须同时提供「请求密文」与「返回密文」——返回复用请求的会话密钥，
+  //         单独一个返回体无法还原会话，因此强制双输入。
+  // 该 Tab 属于手动操作，不受设置里的「自动解密」开关影响。
 
   let cryptoToolRefs = null;
 
-  // 判断输入将要走哪个方向（用于按钮/徽章提示）
-  function detectCryptoToolInput(text) {
-    const input = String(text == null ? "" : text).trim();
-    if (!input) return { kind: "empty", mode: "", label: "自动识别" };
-
-    const obj = parseBodyObject(input);
-    if (obj && typeof obj === "object" && !Array.isArray(obj)) {
-      if (isEnvelopeObject(obj)) {
-        return { kind: "envelope", mode: "decrypt", label: "将解密 · 请求信封" };
-      }
-      if (findEncNode(obj, "", 0)) {
-        return { kind: "inner", mode: "decrypt", label: "将解密 · 响应体" };
-      }
-      return { kind: "json", mode: "encrypt", label: "将加密 · JSON 明文" };
-    }
-
-    if (looksLikeCipherBase64(input)) {
-      return { kind: "base64", mode: "decrypt", label: "将解密 · Base64 密文" };
-    }
-    return { kind: "text", mode: "encrypt", label: "将加密 · 文本明文" };
-  }
-
-  // 当前站点对应的密钥组（仅展示用；解密时仍会依次尝试所有私钥）
-  function updateCryptoToolEnvBadge() {
-    if (!cryptoToolRefs) return;
-    const el = cryptoToolRefs.env;
-    if (!el) return;
-    const env = currentCryptoEnv();
-    const signers = listConfiguredSigners(env);
-    const hasSigner = signers.length > 0;
-    const preferred = env === "prod" ? "生产环境" : "测试环境";
-    el.className = "cryptotool-env " + (env === "prod" ? "is-prod" : "is-test");
-    el.textContent =
-      "当前站点：" +
-      (window.location.hostname || "unknown") +
-      " · " +
-      preferred +
-      " · " +
-      (hasSigner ? "私钥可用（解密时自动匹配）" : "未配置私钥（只能加密）");
-  }
-
-  // 结果区提示
+  // 响应区提示
   function setCryptoToolStatus(message, tone) {
     if (!cryptoToolRefs || !cryptoToolRefs.status) return;
     const el = cryptoToolRefs.status;
@@ -55,56 +16,54 @@
     el.style.display = message ? "" : "none";
   }
 
-  // 输入变化：更新「将加密 / 将解密」徽章
-  function syncCryptoToolDetect() {
+  // 请求密文框提示：是否真的是信封
+  function syncRequestBadge() {
     if (!cryptoToolRefs) return;
-    const info = detectCryptoToolInput(cryptoToolRefs.input.value);
-    cryptoToolRefs.inputBadge.textContent = info.label;
-    cryptoToolRefs.inputBadge.className =
-      "cryptotool-badge" +
-      (info.mode === "decrypt" ? " is-decrypt" : info.mode === "encrypt" ? " is-encrypt" : "");
-    cryptoToolRefs.run.textContent =
-      info.mode === "decrypt" ? "解密为明文" : info.mode === "encrypt" ? "加密为密文" : "加密 / 解密";
-  }
-
-  // 解密请求信封成功后，把会话参数回填到「响应体解密参数」里
-  function fillCryptoToolSession(session, nonce) {
-    if (!cryptoToolRefs) return;
-    if (session) {
-      if (session.timestamp) cryptoToolRefs.timestamp.value = String(session.timestamp);
-      if (session.sessionKey) cryptoToolRefs.sessionKey.value = session.sessionKey;
-      if (session.version) cryptoToolRefs.version.value = session.version;
-    }
-    if (nonce) cryptoToolRefs.nonce.value = nonce;
-  }
-
-  function runCryptoTool() {
-    if (!cryptoToolRefs) return;
-    const input = cryptoToolRefs.input.value;
-    if (!String(input).trim()) {
-      setCryptoToolStatus("请输入要加解密的内容", "error");
+    const text = cryptoToolRefs.requestInput.value.trim();
+    const badge = cryptoToolRefs.requestBadge;
+    if (!text) {
+      badge.textContent = "待输入";
+      badge.className = "cryptotool-badge";
       return;
     }
+    const obj = parseBodyObject(text);
+    const envelope = obj && typeof obj === "object" ? findEnvelopeNode(obj, 0) : null;
+    if (envelope) {
+      badge.textContent = "请求信封 · 可解密";
+      badge.className = "cryptotool-badge is-decrypt";
+    } else if (looksLikeCipherBase64(text)) {
+      badge.textContent = "不是请求信封";
+      badge.className = "cryptotool-badge is-failed";
+    } else {
+      badge.textContent = "非信封文本";
+      badge.className = "cryptotool-badge is-failed";
+    }
+  }
 
-    const options = {
-      timestamp: cryptoToolRefs.timestamp.value.trim(),
-      sessionKey: cryptoToolRefs.sessionKey.value.trim(),
-      nonce: cryptoToolRefs.nonce.value.trim(),
-      version: cryptoToolRefs.version.value.trim(),
-    };
-
-    const result = transformCryptoInput(input, options);
-    if (!result.ok) {
-      cryptoToolRefs.output.value = "";
-      cryptoToolRefs.resultBadge.textContent = "失败";
-      cryptoToolRefs.resultBadge.className = "cryptotool-badge is-failed";
-      setCryptoToolStatus(result.error || "处理失败", "error");
+  // 返回密文框提示：必须是含 nonce + encData 的对象
+  function syncResponseBadge() {
+    if (!cryptoToolRefs) return;
+    const text = cryptoToolRefs.responseInput.value.trim();
+    const badge = cryptoToolRefs.responseBadge;
+    if (!text) {
+      badge.textContent = "待输入";
+      badge.className = "cryptotool-badge";
       return;
     }
+    const obj = parseBodyObject(text);
+    if (obj && typeof obj === "object" && findEncNode(obj, "", 0)) {
+      badge.textContent = "返回体 · 含 encData";
+      badge.className = "cryptotool-badge is-decrypt";
+    } else {
+      badge.textContent = "缺 nonce / encData";
+      badge.className = "cryptotool-badge is-failed";
+    }
+  }
 
-    // 解密结果若是 JSON，自动缩进美化（复制/交换也拿到同一份内容）
-    let outputText = result.output;
-    if (result.mode === "decrypt") {
+  // 结果输出（JSON 自动缩进）
+  function setCryptoToolOutput(text, mode, label) {
+    let outputText = text;
+    if (mode === "decrypt") {
       const parsed = tryParseJsonValue(outputText);
       if (parsed != null) {
         try {
@@ -115,35 +74,100 @@
       }
     }
     cryptoToolRefs.output.value = outputText;
-    const label =
-      result.mode === "decrypt"
-        ? "已解密" + (result.signer && result.signer.label ? " · " + result.signer.label : "")
-        : "已加密" + (result.env ? " · " + (result.env === "prod" ? "生产公钥" : "测试公钥") : "");
-    cryptoToolRefs.resultBadge.textContent = label;
-    cryptoToolRefs.resultBadge.className = "cryptotool-badge " + (result.mode === "decrypt" ? "is-decrypt" : "is-encrypt");
-
-    // 回填会话参数：解请求信封时结果里带 session；解响应内层时把输入里的 nonce 带上
-    if (result.session) {
-      fillCryptoToolSession(result.session, null);
-    } else if (result.format === "inner" || result.format === "base64") {
-      const obj = parseBodyObject(input);
-      const hit = obj && typeof obj === "object" ? findEncNode(obj, "", 0) : null;
-      if (hit && hit.payload.nonce) fillCryptoToolSession(null, hit.payload.nonce);
-    }
-
-    let okText;
-    if (result.mode === "encrypt") {
-      okText = "加密成功。密文为请求信封 JSON，可直接用于抓包对比或接口调试。";
-    } else if (result.format === "envelope") {
-      okText =
-        "解密成功。已缓存该请求的 timestamp 与会话密钥，可直接粘贴对应响应体继续解。";
-    } else {
-      okText = "解密成功。";
-    }
-    setCryptoToolStatus(okText, "ok");
+    cryptoToolRefs.resultBadge.textContent = label || "";
+    cryptoToolRefs.resultBadge.className =
+      "cryptotool-badge" +
+      (mode === "decrypt" ? " is-decrypt" : mode === "encrypt" ? " is-encrypt" : "");
   }
 
-  // 绑定加解密 Tab 的交互（只在窗口初始化时调用一次）
+  // 当前站点密钥环境
+  function updateCryptoToolEnvBadge() {
+    if (!cryptoToolRefs || !cryptoToolRefs.env) return;
+    const el = cryptoToolRefs.env;
+    const env = currentCryptoEnv();
+    const signers = listConfiguredSigners(env);
+    el.className = "cryptotool-env " + (env === "prod" ? "is-prod" : "is-test");
+    el.textContent =
+      "当前站点：" +
+      (window.location.hostname || "unknown") +
+      " · " +
+      (env === "prod" ? "生产环境" : "测试环境") +
+      " · " +
+      (signers.length ? "私钥可用（解密时自动匹配）" : "未配置私钥（只能加密）");
+  }
+
+  function clearCryptoToolResult() {
+    cryptoToolRefs.output.value = "";
+    cryptoToolRefs.resultBadge.textContent = "";
+    cryptoToolRefs.resultBadge.className = "cryptotool-badge";
+    setCryptoToolStatus("", "");
+  }
+
+  // 【请求】解密
+  function runRequestDecrypt() {
+    const r = decryptRequestInput(cryptoToolRefs.requestInput.value);
+    if (!r.ok) {
+      clearCryptoToolResult();
+      cryptoToolRefs.resultBadge.textContent = "失败";
+      cryptoToolRefs.resultBadge.className = "cryptotool-badge is-failed";
+      setCryptoToolStatus(r.error, "error");
+      return;
+    }
+    setCryptoToolOutput(
+      r.plain,
+      "decrypt",
+      "已解密" + (r.signer && r.signer.label ? " · " + r.signer.label : "")
+    );
+    setCryptoToolStatus(
+      "请求解密成功。timestamp=" +
+        r.session.timestamp +
+        " 已记录，可用于解对应返回体。",
+      "ok"
+    );
+  }
+
+  // 【请求】加密
+  function runRequestEncrypt() {
+    const r = encryptRequestInput(cryptoToolRefs.requestInput.value);
+    if (!r.ok) {
+      clearCryptoToolResult();
+      cryptoToolRefs.resultBadge.textContent = "失败";
+      cryptoToolRefs.resultBadge.className = "cryptotool-badge is-failed";
+      setCryptoToolStatus(r.error, "error");
+      return;
+    }
+    setCryptoToolOutput(
+      r.output,
+      "encrypt",
+      "已加密 · " + (r.env === "prod" ? "生产公钥" : "测试公钥")
+    );
+    setCryptoToolStatus("加密成功。密文为请求信封 JSON，可直接用于抓包对比或接口调试。", "ok");
+  }
+
+  // 【返回】解密：请求 + 返回 双输入
+  function runResponseDecrypt() {
+    const r = decryptResponseInput(
+      cryptoToolRefs.requestInput.value,
+      cryptoToolRefs.responseInput.value
+    );
+    if (!r.ok) {
+      clearCryptoToolResult();
+      cryptoToolRefs.resultBadge.textContent = "失败";
+      cryptoToolRefs.resultBadge.className = "cryptotool-badge is-failed";
+      setCryptoToolStatus(r.error, "error");
+      return;
+    }
+    setCryptoToolOutput(
+      r.plain,
+      "decrypt",
+      "已解密" + (r.signer && r.signer.label ? " · " + r.signer.label : "")
+    );
+    setCryptoToolStatus(
+      "返回解密成功（复用请求会话：timestamp=" + r.session.timestamp + "）。",
+      "ok"
+    );
+  }
+
   function initCryptoToolTab() {
     if (!monitorWindow || monitorWindow.closed) return;
     const doc = monitorWindow.document;
@@ -153,32 +177,43 @@
     cryptoToolRefs = {
       panel: panel,
       env: doc.getElementById("cryptotool-env"),
-      input: doc.getElementById("cryptotool-input"),
+      requestInput: doc.getElementById("cryptotool-request"),
+      responseInput: doc.getElementById("cryptotool-response"),
+      requestBadge: doc.getElementById("cryptotool-request-badge"),
+      responseBadge: doc.getElementById("cryptotool-response-badge"),
       output: doc.getElementById("cryptotool-output"),
-      inputBadge: doc.getElementById("cryptotool-input-badge"),
       resultBadge: doc.getElementById("cryptotool-result-badge"),
-      run: doc.getElementById("cryptotool-run"),
+      status: doc.getElementById("cryptotool-status"),
+      runDecrypt: doc.getElementById("cryptotool-request-decrypt"),
+      runEncrypt: doc.getElementById("cryptotool-request-encrypt"),
+      runResponse: doc.getElementById("cryptotool-response-decrypt"),
       swap: doc.getElementById("cryptotool-swap"),
       clear: doc.getElementById("cryptotool-clear"),
       copy: doc.getElementById("cryptotool-copy"),
-      status: doc.getElementById("cryptotool-status"),
-      advanced: doc.getElementById("cryptotool-advanced"),
-      timestamp: doc.getElementById("cryptotool-timestamp"),
-      nonce: doc.getElementById("cryptotool-nonce"),
-      sessionKey: doc.getElementById("cryptotool-sessionkey"),
-      version: doc.getElementById("cryptotool-version"),
     };
-    if (!cryptoToolRefs.input || !cryptoToolRefs.output) return;
+    if (!cryptoToolRefs.requestInput || !cryptoToolRefs.output) return;
 
-    cryptoToolRefs.input.addEventListener("input", syncCryptoToolDetect);
-    cryptoToolRefs.input.addEventListener("keydown", (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-        e.preventDefault();
-        runCryptoTool();
-      }
+    cryptoToolRefs.requestInput.addEventListener("input", () => {
+      syncRequestBadge();
+      syncResponseBadge();
     });
+    cryptoToolRefs.responseInput.addEventListener("input", syncResponseBadge);
 
-    cryptoToolRefs.run.addEventListener("click", runCryptoTool);
+    // Ctrl+Enter：在请求框执行请求解密；在返回框执行返回解密
+    const bindEnter = (el, fn) => {
+      el.addEventListener("keydown", (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+          e.preventDefault();
+          fn();
+        }
+      });
+    };
+    bindEnter(cryptoToolRefs.requestInput, runRequestDecrypt);
+    bindEnter(cryptoToolRefs.responseInput, runResponseDecrypt);
+
+    cryptoToolRefs.runDecrypt.addEventListener("click", runRequestDecrypt);
+    cryptoToolRefs.runEncrypt.addEventListener("click", runRequestEncrypt);
+    cryptoToolRefs.runResponse.addEventListener("click", runResponseDecrypt);
 
     cryptoToolRefs.swap.addEventListener("click", () => {
       const out = cryptoToolRefs.output.value;
@@ -186,21 +221,20 @@
         setCryptoToolStatus("结果为空，没有可交换的内容", "error");
         return;
       }
-      cryptoToolRefs.input.value = out;
-      cryptoToolRefs.output.value = "";
-      cryptoToolRefs.resultBadge.textContent = "";
-      cryptoToolRefs.resultBadge.className = "cryptotool-badge";
-      syncCryptoToolDetect();
-      setCryptoToolStatus("已将结果移到输入框", "");
+      cryptoToolRefs.requestInput.value = out;
+      cryptoToolRefs.responseInput.value = "";
+      clearCryptoToolResult();
+      syncRequestBadge();
+      syncResponseBadge();
+      setCryptoToolStatus("已将结果移到「请求」输入框", "");
     });
 
     cryptoToolRefs.clear.addEventListener("click", () => {
-      cryptoToolRefs.input.value = "";
-      cryptoToolRefs.output.value = "";
-      cryptoToolRefs.resultBadge.textContent = "";
-      cryptoToolRefs.resultBadge.className = "cryptotool-badge";
-      setCryptoToolStatus("", "");
-      syncCryptoToolDetect();
+      cryptoToolRefs.requestInput.value = "";
+      cryptoToolRefs.responseInput.value = "";
+      clearCryptoToolResult();
+      syncRequestBadge();
+      syncResponseBadge();
     });
 
     cryptoToolRefs.copy.addEventListener("click", () => {
@@ -212,7 +246,8 @@
       setCryptoToolStatus("已复制结果", "ok");
     });
 
-    syncCryptoToolDetect();
+    syncRequestBadge();
+    syncResponseBadge();
     updateCryptoToolEnvBadge();
     setCryptoToolStatus("", "");
   }

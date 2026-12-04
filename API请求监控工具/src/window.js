@@ -249,7 +249,7 @@
                 <span class="cryptotool-icon">🔐</span>
                 <div>
                   <h3>加解密工具</h3>
-                  <div class="cryptotool-sub">输入明文加密为信封密文，输入密文解密为明文</div>
+                  <div class="cryptotool-sub">请求可直接解密；返回需同时提供请求与返回密文</div>
                 </div>
               </div>
               <div class="cryptotool-actions">
@@ -260,67 +260,65 @@
             <div id="cryptotool-env" class="cryptotool-env is-test"></div>
 
             <div class="cryptotool-grid">
+              <!-- 左：请求 -->
               <div class="cryptotool-col">
                 <div class="cryptotool-col-head">
-                  <span class="cryptotool-col-title">输入</span>
-                  <span id="cryptotool-input-badge" class="cryptotool-badge">自动识别</span>
+                  <span class="cryptotool-col-title">请求</span>
+                  <span id="cryptotool-request-badge" class="cryptotool-badge">待输入</span>
                 </div>
                 <textarea
-                  id="cryptotool-input"
+                  id="cryptotool-request"
                   class="cryptotool-textarea"
                   spellcheck="false"
                   autocomplete="off"
-                  placeholder="粘贴请求信封 JSON / 响应体 / 明文 JSON / 普通文本…&#10;&#10;Ctrl+Enter 执行"
+                  placeholder="请求密文：粘贴请求信封 JSON（version / timestamp / encKey / nonce / encData）&#10;或输入明文后点「加密为密文」&#10;&#10;Ctrl+Enter 解密"
                 ></textarea>
+                <div class="cryptotool-col-foot">
+                  <button id="cryptotool-request-decrypt" class="cryptotool-btn primary">解密请求</button>
+                  <button id="cryptotool-request-encrypt" class="cryptotool-btn">加密为密文</button>
+                </div>
               </div>
 
+              <!-- 右：返回 -->
               <div class="cryptotool-col">
                 <div class="cryptotool-col-head">
-                  <span class="cryptotool-col-title">结果</span>
-                  <span id="cryptotool-result-badge" class="cryptotool-badge"></span>
-                  <button id="cryptotool-copy" class="cryptotool-btn ghost small">复制</button>
+                  <span class="cryptotool-col-title">返回</span>
+                  <span id="cryptotool-response-badge" class="cryptotool-badge">待输入</span>
                 </div>
                 <textarea
-                  id="cryptotool-output"
-                  class="cryptotool-textarea output"
+                  id="cryptotool-response"
+                  class="cryptotool-textarea"
                   spellcheck="false"
-                  readonly
-                  placeholder="结果显示在这里"
+                  autocomplete="off"
+                  placeholder="返回密文：粘贴响应体 / 响应内层（含 nonce + encData）&#10;&#10;需先填写左侧「请求」密文才能解密&#10;Ctrl+Enter 解密"
                 ></textarea>
+                <div class="cryptotool-col-foot">
+                  <button id="cryptotool-response-decrypt" class="cryptotool-btn primary">
+                    用请求 + 返回解密
+                  </button>
+                  <span class="cryptotool-hint-inline">返回复用请求的会话密钥</span>
+                </div>
               </div>
             </div>
 
-            <div class="cryptotool-toolbar">
-              <button id="cryptotool-run" class="cryptotool-btn primary">加密 / 解密</button>
-              <button id="cryptotool-swap" class="cryptotool-btn">结果 → 输入</button>
-              <span id="cryptotool-status" class="cryptotool-status" style="display: none"></span>
+            <!-- 结果 -->
+            <div class="cryptotool-result">
+              <div class="cryptotool-col-head">
+                <span class="cryptotool-col-title">结果</span>
+                <span id="cryptotool-result-badge" class="cryptotool-badge"></span>
+                <button id="cryptotool-copy" class="cryptotool-btn ghost small">复制</button>
+                <button id="cryptotool-swap" class="cryptotool-btn ghost small">结果 → 请求</button>
+              </div>
+              <textarea
+                id="cryptotool-output"
+                class="cryptotool-textarea output"
+                spellcheck="false"
+                readonly
+                placeholder="结果显示在这里"
+              ></textarea>
             </div>
 
-            <details id="cryptotool-advanced" class="cryptotool-advanced">
-              <summary>响应体解密参数（可选 · 解密请求信封后自动带入）</summary>
-              <div class="cryptotool-adv-grid">
-                <label>
-                  请求 timestamp
-                  <input id="cryptotool-timestamp" type="text" placeholder="如 1730000000000" />
-                </label>
-                <label>
-                  协议版本
-                  <input id="cryptotool-version" type="text" placeholder="2.0" />
-                </label>
-                <label>
-                  会话密钥 sessionKey（32 字节 Base64）
-                  <input id="cryptotool-sessionkey" type="text" placeholder="先解密请求信封可自动带入" />
-                </label>
-                <label>
-                  nonce（12 字节 Base64，仅解裸 Base64 时需填）
-                  <input id="cryptotool-nonce" type="text" placeholder="可选" />
-                </label>
-              </div>
-              <div class="cryptotool-adv-hint">
-                解密响应体时，AAD 为 <code>版本|请求timestamp|RES</code>，会话密钥复用该请求的 encKey。
-                先粘贴一次对应的请求信封并解密，脚本会缓存 timestamp 与 sessionKey。
-              </div>
-            </details>
+            <div id="cryptotool-status" class="cryptotool-status" style="display: none"></div>
           </div>
         </div>
         <div id="api-detail-mask"></div>

@@ -1110,8 +1110,21 @@
     }
   }
 
-  // 加解密工具最近一次解出会话（用于「先粘请求信封、再粘响应内层」的连续解密）
-  let cryptoToolSession = null;
+  // 深度优先查找「请求信封」节点（支持被外层包装的报文）
+  function findEnvelopeNode(value, depth) {
+    depth = depth || 0;
+    if (depth > 12 || value == null || typeof value !== "object") return null;
+    if (!Array.isArray(value) && isEnvelopeObject(value)) return value;
+    const keys = Object.keys(value);
+    for (let i = 0; i < keys.length; i++) {
+      const child = value[keys[i]];
+      if (child && typeof child === "object") {
+        const hit = findEnvelopeNode(child, depth + 1);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  }
 
   // 是否像「密文 Base64」：标准 Base64 字母表、长度足够，且明显不是普通英文单词拼成的文本。
   // 英文句子恰好只含字母时也满足 Base64 规则，用「连续 4 字符无分隔 + 长度」做保守判断。
@@ -1127,192 +1140,128 @@
   }
 
   /**
-   * 加解密工具：输入 → 输出（自动判断方向）
-   *   - 请求信封 JSON       → 解密为明文，并缓存会话（timestamp + sessionKey）
-   *   - 响应外包装/内层     → 用会话（或手动填写的 timestamp + sessionKey）解密
-   *   - 其它 JSON / 文本    → 按当前环境公钥加密为请求信封 JSON
-   *
-   * options: { env, timestamp, version, sessionKey }
-   * 返回 { ok, mode: "encrypt"|"decrypt", format, output, signer, env, error }
+   * 【请求】解密：输入请求密文（信封），输出明文
+   * 支持外层包装（自动深度查找信封节点）
+   * 返回 { ok, plain, plainObject, session, signer, error }
    */
-  function transformCryptoInput(text, options) {
-    options = options || {};
+  function decryptRequestInput(text, env) {
     const input = String(text == null ? "" : text).trim();
-    if (!input) return { ok: false, error: "请输入要加解密的内容" };
+    if (!input) return { ok: false, error: "请输入请求密文（请求信封 JSON）" };
 
-    const useEnv = options.env || currentCryptoEnv();
     const obj = parseBodyObject(input);
+    const envelope = obj && typeof obj === "object" ? findEnvelopeNode(obj, 0) : null;
+    if (!envelope) {
+      return {
+        ok: false,
+        error: "不是请求信封：需要包含 version / timestamp / encKey / nonce / encData",
+      };
+    }
 
-    // ---------- 1) 解密：请求信封 ----------
-    if (obj && typeof obj === "object" && !Array.isArray(obj) && isEnvelopeObject(obj)) {
-      const r = decryptRequestBody(obj, useEnv, { manual: true });
-      if (!r.ok) return { ok: false, mode: "decrypt", format: "envelope", error: r.error };
-      // 缓存会话：紧接着粘响应内层时可直接解密
-      cryptoToolSession = {
+    const useEnv = env || currentCryptoEnv();
+    const r = decryptRequestBody(envelope, useEnv, { manual: true });
+    if (!r.ok) return { ok: false, error: r.error };
+
+    return {
+      ok: true,
+      plain: r.plain,
+      plainObject: r.plainObject,
+      session: {
         timestamp: r.session.timestamp,
         version: r.session.version,
         sessionKey: bytesToBase64(r.session.key),
-      };
-      return {
-        ok: true,
-        mode: "decrypt",
-        format: "envelope",
-        output: r.plain,
-        plain: r.plain,
-        signer: r.signer,
-        session: cryptoToolSession,
-      };
-    }
-
-    // ---------- 2) 解密：响应外包装 / 内层 ----------
-    if (obj && typeof obj === "object" && !Array.isArray(obj)) {
-      const hit = findEncNode(obj, "", 0);
-      if (hit) {
-        // 嵌套的请求信封（如 { data: { version, timestamp, encKey, ... } }）
-        if (isEnvelopeObject(hit.payload)) {
-          const r = decryptRequestBody(hit.payload, useEnv, { manual: true });
-          if (!r.ok) return { ok: false, mode: "decrypt", format: "envelope", error: r.error };
-          cryptoToolSession = {
-            timestamp: r.session.timestamp,
-            version: r.session.version,
-            sessionKey: bytesToBase64(r.session.key),
-          };
-          return {
-            ok: true,
-            mode: "decrypt",
-            format: "envelope",
-            output: r.plain,
-            plain: r.plain,
-            signer: r.signer,
-            session: cryptoToolSession,
-          };
-        }
-        const r = decryptInnerInput(hit.payload, options, useEnv);
-        if (!r.ok) return { ok: false, mode: "decrypt", format: "inner", error: r.error };
-        return {
-          ok: true,
-          mode: "decrypt",
-          format: "inner",
-          output: r.plain,
-          plain: r.plain,
-          signer: r.signer,
-        };
-      }
-      // 普通 JSON → 加密
-      return encryptInputObject(obj, useEnv);
-    }
-
-    // ---------- 3) 裸 Base64 密文：按响应内层尝试（必须能确定 AAD 与会话） ----------
-    const compact = input.replace(/\s+/g, "");
-    if (looksLikeCipherBase64(compact)) {
-      const r = decryptInnerInput({ encData: compact, nonce: options.nonce }, options, useEnv);
-      if (r.ok) {
-        return {
-          ok: true,
-          mode: "decrypt",
-          format: "base64",
-          output: r.plain,
-          plain: r.plain,
-          signer: r.signer,
-        };
-      }
-      return {
-        ok: false,
-        mode: "decrypt",
-        format: "base64",
-        error:
-          "看起来是 Base64 密文，但信息不足：" +
-          r.error +
-          "。请粘贴完整的请求信封 JSON 或响应内层对象（含 nonce / encData）。",
-      };
-    }
-
-    // ---------- 4) 其它（纯文本 / 数字等） → 加密 ----------
-    return encryptInputObject(input, useEnv);
-  }
-
-  // 明文 → 请求信封 JSON（工具输出）
-  function encryptInputObject(value, env) {
-    const r = encryptRequestBody(value, env);
-    if (!r.ok) return { ok: false, mode: "encrypt", error: r.error };
-    return {
-      ok: true,
-      mode: "encrypt",
-      format: "envelope",
-      output: JSON.stringify(r.envelope, null, 2),
-      envelope: r.envelope,
-      env: r.env,
-      plain: r.plain,
+      },
+      signer: r.signer,
+      env: useEnv,
     };
   }
 
   /**
-   * 解密「响应内层」：AAD = <version>|<请求 timestamp>|RES
-   * options: { timestamp, version, sessionKey, nonce }
-   * 未显式提供 timestamp / sessionKey 时，回退到「最近一次解出的请求会话」——
-   * 这样「先解请求信封、再解响应体」不用手工抄参数。
+   * 【请求】加密：输入明文，输出请求信封 JSON
+   * 返回 { ok, envelope, output, plain, env, error }
    */
-  function decryptInnerInput(inner, options, env) {
-    options = options || {};
-    const cached = cryptoToolSession;
+  function encryptRequestInput(text, env) {
+    const input = String(text == null ? "" : text).trim();
+    if (!input) return { ok: false, error: "请输入要加密的明文" };
+    const obj = tryParseJsonValue(input);
+    const r = encryptRequestBody(obj != null ? obj : input, env || currentCryptoEnv());
+    if (!r.ok) return { ok: false, error: r.error };
+    return {
+      ok: true,
+      envelope: r.envelope,
+      output: JSON.stringify(r.envelope, null, 2),
+      plain: r.plain,
+      env: r.env,
+    };
+  }
+
+  /**
+   * 【返回】解密：必须同时提供「请求密文」与「返回密文」
+   * 请求密文用于解出会话密钥（响应复用请求的会话），返回密文才是被解密的内容。
+   * 返回 { ok, plain, plainObject, session, signer, requestPlain, error }
+   */
+  function decryptResponseInput(requestText, responseText, env) {
+    const reqInput = String(requestText == null ? "" : requestText).trim();
+    const respInput = String(responseText == null ? "" : responseText).trim();
+    if (!reqInput && !respInput) {
+      return { ok: false, error: "请先填写请求密文与返回密文" };
+    }
+    if (!reqInput) {
+      return {
+        ok: false,
+        error: "返回密文必须配合请求密文才能解密：请粘贴产生该返回的请求信封",
+      };
+    }
+    if (!respInput) {
+      return { ok: false, error: "请粘贴需要解密的返回密文" };
+    }
+
     const useEnv = env || currentCryptoEnv();
-    const version = isNonEmptyString(options.version)
-      ? String(options.version)
-      : (cached && cached.version) || CRYPTO_DEFAULT_VERSION;
 
-    let timestamp = Number(options.timestamp);
-    if (!isFinite(timestamp) || timestamp <= 0) {
-      timestamp = cached ? cached.timestamp : NaN;
-    }
-    if (!isFinite(timestamp) || timestamp <= 0) {
-      return {
-        ok: false,
-        error: "缺少请求 timestamp（响应 AAD 需要它：先解一次对应的请求信封即可自动带入）",
-      };
+    // 1) 请求密文 → 会话
+    const req = decryptRequestInput(reqInput, useEnv);
+    if (!req.ok) {
+      return { ok: false, error: "请求密文解密失败：" + req.error };
     }
 
-    const nonce = isNonEmptyString(inner.nonce)
-      ? inner.nonce
-      : isNonEmptyString(options.nonce)
-      ? options.nonce
-      : "";
-    if (!nonce) return { ok: false, error: "缺少 nonce（12 字节随机数，Base64）" };
-    if (!isNonEmptyString(inner.encData)) return { ok: false, error: "缺少 encData" };
-
-    let sessionKey = null;
-    if (isNonEmptyString(options.sessionKey)) {
-      const bytes = base64ToBytes(options.sessionKey);
-      if (bytes.length !== 32) {
-        return { ok: false, error: "sessionKey 应为 32 字节（Base64 编码后 44 个字符）" };
-      }
-      sessionKey = bytes;
-    } else if (cached && cached.sessionKey) {
-      sessionKey = base64ToBytes(cached.sessionKey);
+    // 2) 返回密文 → 定位 encData 节点
+    const obj = parseBodyObject(respInput);
+    if (!obj || typeof obj !== "object") {
+      return { ok: false, error: "返回密文不是 JSON 对象" };
     }
-    if (!sessionKey) {
-      return {
-        ok: false,
-        error: "缺少会话密钥：仅凭 encData 无法还原，请先解密对应的请求信封",
-      };
+    const hit = findEncNode(obj, "", 0);
+    if (!hit) {
+      return { ok: false, error: "返回密文中没有 encData 字段" };
     }
 
+    // 3) 用请求会话解返回
     try {
-      const aad = bytesFromUtf8(version + "|" + timestamp + "|RES");
+      const aad = bytesFromUtf8(req.session.version + "|" + req.session.timestamp + "|RES");
       const plain = bytesToUtf8(
         aesGcmDecryptBytes(
-          sessionKey,
-          base64ToBytes(nonce),
+          base64ToBytes(req.session.sessionKey),
+          base64ToBytes(hit.payload.nonce),
           aad,
-          base64ToBytes(inner.encData)
+          base64ToBytes(hit.payload.encData)
         )
       );
+      const parsed = tryParseJsonValue(plain);
       return {
         ok: true,
         plain: plain,
-        signer: { env: useEnv, label: useEnv === "prod" ? "生产密钥" : "测试密钥" },
+        plainObject: parsed,
+        session: req.session,
+        requestPlain: req.plain,
+        signer: req.signer,
+        env: useEnv,
       };
     } catch (e) {
-      return { ok: false, error: e && e.message ? e.message : String(e) };
+      return {
+        ok: false,
+        error:
+          "返回体解密失败：" +
+          (e && e.message ? e.message : String(e)) +
+          "（请确认请求密文与返回密文来自同一次调用）",
+      };
     }
   }
 
@@ -2817,7 +2766,7 @@
           .cryptotool-env.is-test { background: #f0f7ff; border-color: #dbeafe; color: #1d4ed8; }
           .cryptotool-env.is-prod { background: #fff8e6; border-color: #f5e0b0; color: #a16207; }
           .cryptotool-grid {
-          flex: 1;
+          flex: 3;
           min-height: 0;
           display: grid;
           grid-template-columns: 1fr 1fr;
@@ -2862,20 +2811,60 @@
           .cryptotool-col-head .cryptotool-btn { margin-left: auto; }
           .cryptotool-textarea {
           flex: 1;
-          min-height: 140px;
+          min-height: 120px;
           width: 100%;
           resize: none;
           border: none;
           outline: none;
           padding: 10px 12px;
-          background: transparent;
+          background: #fff;
           color: #0f172a;
           font-family: ui-monospace, Consolas, "SFMono-Regular", monospace;
           font-size: 12px;
           line-height: 1.55;
           }
+          .cryptotool-textarea:focus { background: #fff; box-shadow: inset 0 0 0 2px rgba(33,150,243,.25); }
           .cryptotool-textarea.output { background: #fbfdff; }
           .cryptotool-textarea::placeholder { color: #a8b3c1; }
+          .cryptotool-col-foot {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          flex-wrap: wrap;
+          padding: 8px 10px;
+          border-top: 1px solid #eef3f9;
+          background: #fff;
+          flex-shrink: 0;
+          }
+          .cryptotool-hint-inline {
+          font-size: 10.5px;
+          color: #a1a1aa;
+          }
+          .cryptotool-result {
+          flex: 2;
+          min-height: 0;
+          display: flex;
+          flex-direction: column;
+          background: #f8fafc;
+          border: 1px solid #e8eef5;
+          border-radius: 10px;
+          overflow: hidden;
+          }
+          .cryptotool-result .cryptotool-col-head {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          padding: 7px 10px;
+          border-bottom: 1px solid #eef3f9;
+          background: #fff;
+          flex-shrink: 0;
+          }
+          .cryptotool-result .cryptotool-col-head .cryptotool-btn.small {
+          margin-left: 0;
+          }
+          .cryptotool-result .cryptotool-col-head .cryptotool-btn.small:first-of-type {
+          margin-left: auto;
+          }
           .cryptotool-toolbar {
           display: flex;
           align-items: center;
@@ -2901,74 +2890,22 @@
           .cryptotool-btn.ghost { background: transparent; }
           .cryptotool-btn.small { padding: 2px 8px; font-size: 11px; }
           .cryptotool-status {
+          flex-shrink: 0;
           font-size: 11.5px;
           line-height: 1.5;
           color: #64748b;
           min-width: 0;
+          padding: 2px 2px;
           }
           .cryptotool-status.is-ok { color: #15803d; }
           .cryptotool-status.is-error { color: #b91c1c; }
-          .cryptotool-advanced {
-          flex-shrink: 0;
-          border: 1px solid #e8eef5;
-          border-radius: 10px;
-          background: #f8fafc;
-          padding: 8px 12px;
-          font-size: 11.5px;
-          color: #64748b;
-          }
-          .cryptotool-advanced summary {
-          cursor: pointer;
-          font-weight: 600;
-          color: #475569;
-          user-select: none;
-          }
-          .cryptotool-adv-grid {
-          display: grid;
-          grid-template-columns: 1fr 1fr;
-          gap: 8px 12px;
-          margin-top: 10px;
-          }
-          .cryptotool-adv-grid label {
-          display: flex;
-          flex-direction: column;
-          gap: 4px;
-          font-size: 11px;
-          color: #64748b;
-          }
-          .cryptotool-adv-grid input {
-          padding: 6px 9px;
-          border: 1px solid #dbe3ec;
-          border-radius: 7px;
-          background: #fff;
-          color: #0f172a;
-          font-family: ui-monospace, Consolas, monospace;
-          font-size: 11.5px;
-          outline: none;
-          }
-          .cryptotool-adv-grid input:focus {
-          border-color: #2196F3;
-          box-shadow: 0 0 0 3px rgba(33,150,243,.12);
-          }
-          .cryptotool-adv-hint {
-          margin-top: 8px;
-          line-height: 1.55;
-          color: #94a3b8;
-          }
-          .cryptotool-adv-hint code {
-          background: #eef2f7;
-          border-radius: 4px;
-          padding: 0 4px;
-          font-size: 11px;
-          color: #475569;
-          }
           @media (max-width: 820px) {
           .cryptotool-grid {
           grid-template-columns: 1fr;
-          grid-auto-rows: minmax(160px, auto);
+          grid-auto-rows: minmax(150px, auto);
           flex: none;
           }
-          .cryptotool-adv-grid { grid-template-columns: 1fr; }
+          .cryptotool-result { min-height: 160px; }
           }
 
           .storage-panel {
@@ -3291,7 +3228,7 @@
                 <span class="cryptotool-icon">🔐</span>
                 <div>
                   <h3>加解密工具</h3>
-                  <div class="cryptotool-sub">输入明文加密为信封密文，输入密文解密为明文</div>
+                  <div class="cryptotool-sub">请求可直接解密；返回需同时提供请求与返回密文</div>
                 </div>
               </div>
               <div class="cryptotool-actions">
@@ -3302,67 +3239,65 @@
             <div id="cryptotool-env" class="cryptotool-env is-test"></div>
 
             <div class="cryptotool-grid">
+              <!-- 左：请求 -->
               <div class="cryptotool-col">
                 <div class="cryptotool-col-head">
-                  <span class="cryptotool-col-title">输入</span>
-                  <span id="cryptotool-input-badge" class="cryptotool-badge">自动识别</span>
+                  <span class="cryptotool-col-title">请求</span>
+                  <span id="cryptotool-request-badge" class="cryptotool-badge">待输入</span>
                 </div>
                 <textarea
-                  id="cryptotool-input"
+                  id="cryptotool-request"
                   class="cryptotool-textarea"
                   spellcheck="false"
                   autocomplete="off"
-                  placeholder="粘贴请求信封 JSON / 响应体 / 明文 JSON / 普通文本…&#10;&#10;Ctrl+Enter 执行"
+                  placeholder="请求密文：粘贴请求信封 JSON（version / timestamp / encKey / nonce / encData）&#10;或输入明文后点「加密为密文」&#10;&#10;Ctrl+Enter 解密"
                 ></textarea>
+                <div class="cryptotool-col-foot">
+                  <button id="cryptotool-request-decrypt" class="cryptotool-btn primary">解密请求</button>
+                  <button id="cryptotool-request-encrypt" class="cryptotool-btn">加密为密文</button>
+                </div>
               </div>
 
+              <!-- 右：返回 -->
               <div class="cryptotool-col">
                 <div class="cryptotool-col-head">
-                  <span class="cryptotool-col-title">结果</span>
-                  <span id="cryptotool-result-badge" class="cryptotool-badge"></span>
-                  <button id="cryptotool-copy" class="cryptotool-btn ghost small">复制</button>
+                  <span class="cryptotool-col-title">返回</span>
+                  <span id="cryptotool-response-badge" class="cryptotool-badge">待输入</span>
                 </div>
                 <textarea
-                  id="cryptotool-output"
-                  class="cryptotool-textarea output"
+                  id="cryptotool-response"
+                  class="cryptotool-textarea"
                   spellcheck="false"
-                  readonly
-                  placeholder="结果显示在这里"
+                  autocomplete="off"
+                  placeholder="返回密文：粘贴响应体 / 响应内层（含 nonce + encData）&#10;&#10;需先填写左侧「请求」密文才能解密&#10;Ctrl+Enter 解密"
                 ></textarea>
+                <div class="cryptotool-col-foot">
+                  <button id="cryptotool-response-decrypt" class="cryptotool-btn primary">
+                    用请求 + 返回解密
+                  </button>
+                  <span class="cryptotool-hint-inline">返回复用请求的会话密钥</span>
+                </div>
               </div>
             </div>
 
-            <div class="cryptotool-toolbar">
-              <button id="cryptotool-run" class="cryptotool-btn primary">加密 / 解密</button>
-              <button id="cryptotool-swap" class="cryptotool-btn">结果 → 输入</button>
-              <span id="cryptotool-status" class="cryptotool-status" style="display: none"></span>
+            <!-- 结果 -->
+            <div class="cryptotool-result">
+              <div class="cryptotool-col-head">
+                <span class="cryptotool-col-title">结果</span>
+                <span id="cryptotool-result-badge" class="cryptotool-badge"></span>
+                <button id="cryptotool-copy" class="cryptotool-btn ghost small">复制</button>
+                <button id="cryptotool-swap" class="cryptotool-btn ghost small">结果 → 请求</button>
+              </div>
+              <textarea
+                id="cryptotool-output"
+                class="cryptotool-textarea output"
+                spellcheck="false"
+                readonly
+                placeholder="结果显示在这里"
+              ></textarea>
             </div>
 
-            <details id="cryptotool-advanced" class="cryptotool-advanced">
-              <summary>响应体解密参数（可选 · 解密请求信封后自动带入）</summary>
-              <div class="cryptotool-adv-grid">
-                <label>
-                  请求 timestamp
-                  <input id="cryptotool-timestamp" type="text" placeholder="如 1730000000000" />
-                </label>
-                <label>
-                  协议版本
-                  <input id="cryptotool-version" type="text" placeholder="2.0" />
-                </label>
-                <label>
-                  会话密钥 sessionKey（32 字节 Base64）
-                  <input id="cryptotool-sessionkey" type="text" placeholder="先解密请求信封可自动带入" />
-                </label>
-                <label>
-                  nonce（12 字节 Base64，仅解裸 Base64 时需填）
-                  <input id="cryptotool-nonce" type="text" placeholder="可选" />
-                </label>
-              </div>
-              <div class="cryptotool-adv-hint">
-                解密响应体时，AAD 为 <code>版本|请求timestamp|RES</code>，会话密钥复用该请求的 encKey。
-                先粘贴一次对应的请求信封并解密，脚本会缓存 timestamp 与 sessionKey。
-              </div>
-            </details>
+            <div id="cryptotool-status" class="cryptotool-status" style="display: none"></div>
           </div>
         </div>
         <div id="api-detail-mask"></div>
@@ -4947,54 +4882,15 @@
 
   // ========== ui/cryptotool.js ==========
   // ========== 加解密工具 Tab ==========
-  // 手动输入明文 → 加密为密文（请求信封 JSON）；输入密文 → 解密为明文。
-  // 密文支持：请求信封 JSON、响应体（含 encData）、单独 encData（需 advanced 参数）。
-  // 该 Tab 属于「手动操作」，不受设置里的「自动解密」开关影响。
+  // 两个场景分开：
+  //   请求：可直接解密（信封自带 encKey/nonce/timestamp）；也可把明文加密为信封。
+  //   返回：必须同时提供「请求密文」与「返回密文」——返回复用请求的会话密钥，
+  //         单独一个返回体无法还原会话，因此强制双输入。
+  // 该 Tab 属于手动操作，不受设置里的「自动解密」开关影响。
 
   let cryptoToolRefs = null;
 
-  // 判断输入将要走哪个方向（用于按钮/徽章提示）
-  function detectCryptoToolInput(text) {
-    const input = String(text == null ? "" : text).trim();
-    if (!input) return { kind: "empty", mode: "", label: "自动识别" };
-
-    const obj = parseBodyObject(input);
-    if (obj && typeof obj === "object" && !Array.isArray(obj)) {
-      if (isEnvelopeObject(obj)) {
-        return { kind: "envelope", mode: "decrypt", label: "将解密 · 请求信封" };
-      }
-      if (findEncNode(obj, "", 0)) {
-        return { kind: "inner", mode: "decrypt", label: "将解密 · 响应体" };
-      }
-      return { kind: "json", mode: "encrypt", label: "将加密 · JSON 明文" };
-    }
-
-    if (looksLikeCipherBase64(input)) {
-      return { kind: "base64", mode: "decrypt", label: "将解密 · Base64 密文" };
-    }
-    return { kind: "text", mode: "encrypt", label: "将加密 · 文本明文" };
-  }
-
-  // 当前站点对应的密钥组（仅展示用；解密时仍会依次尝试所有私钥）
-  function updateCryptoToolEnvBadge() {
-    if (!cryptoToolRefs) return;
-    const el = cryptoToolRefs.env;
-    if (!el) return;
-    const env = currentCryptoEnv();
-    const signers = listConfiguredSigners(env);
-    const hasSigner = signers.length > 0;
-    const preferred = env === "prod" ? "生产环境" : "测试环境";
-    el.className = "cryptotool-env " + (env === "prod" ? "is-prod" : "is-test");
-    el.textContent =
-      "当前站点：" +
-      (window.location.hostname || "unknown") +
-      " · " +
-      preferred +
-      " · " +
-      (hasSigner ? "私钥可用（解密时自动匹配）" : "未配置私钥（只能加密）");
-  }
-
-  // 结果区提示
+  // 响应区提示
   function setCryptoToolStatus(message, tone) {
     if (!cryptoToolRefs || !cryptoToolRefs.status) return;
     const el = cryptoToolRefs.status;
@@ -5003,56 +4899,54 @@
     el.style.display = message ? "" : "none";
   }
 
-  // 输入变化：更新「将加密 / 将解密」徽章
-  function syncCryptoToolDetect() {
+  // 请求密文框提示：是否真的是信封
+  function syncRequestBadge() {
     if (!cryptoToolRefs) return;
-    const info = detectCryptoToolInput(cryptoToolRefs.input.value);
-    cryptoToolRefs.inputBadge.textContent = info.label;
-    cryptoToolRefs.inputBadge.className =
-      "cryptotool-badge" +
-      (info.mode === "decrypt" ? " is-decrypt" : info.mode === "encrypt" ? " is-encrypt" : "");
-    cryptoToolRefs.run.textContent =
-      info.mode === "decrypt" ? "解密为明文" : info.mode === "encrypt" ? "加密为密文" : "加密 / 解密";
-  }
-
-  // 解密请求信封成功后，把会话参数回填到「响应体解密参数」里
-  function fillCryptoToolSession(session, nonce) {
-    if (!cryptoToolRefs) return;
-    if (session) {
-      if (session.timestamp) cryptoToolRefs.timestamp.value = String(session.timestamp);
-      if (session.sessionKey) cryptoToolRefs.sessionKey.value = session.sessionKey;
-      if (session.version) cryptoToolRefs.version.value = session.version;
-    }
-    if (nonce) cryptoToolRefs.nonce.value = nonce;
-  }
-
-  function runCryptoTool() {
-    if (!cryptoToolRefs) return;
-    const input = cryptoToolRefs.input.value;
-    if (!String(input).trim()) {
-      setCryptoToolStatus("请输入要加解密的内容", "error");
+    const text = cryptoToolRefs.requestInput.value.trim();
+    const badge = cryptoToolRefs.requestBadge;
+    if (!text) {
+      badge.textContent = "待输入";
+      badge.className = "cryptotool-badge";
       return;
     }
+    const obj = parseBodyObject(text);
+    const envelope = obj && typeof obj === "object" ? findEnvelopeNode(obj, 0) : null;
+    if (envelope) {
+      badge.textContent = "请求信封 · 可解密";
+      badge.className = "cryptotool-badge is-decrypt";
+    } else if (looksLikeCipherBase64(text)) {
+      badge.textContent = "不是请求信封";
+      badge.className = "cryptotool-badge is-failed";
+    } else {
+      badge.textContent = "非信封文本";
+      badge.className = "cryptotool-badge is-failed";
+    }
+  }
 
-    const options = {
-      timestamp: cryptoToolRefs.timestamp.value.trim(),
-      sessionKey: cryptoToolRefs.sessionKey.value.trim(),
-      nonce: cryptoToolRefs.nonce.value.trim(),
-      version: cryptoToolRefs.version.value.trim(),
-    };
-
-    const result = transformCryptoInput(input, options);
-    if (!result.ok) {
-      cryptoToolRefs.output.value = "";
-      cryptoToolRefs.resultBadge.textContent = "失败";
-      cryptoToolRefs.resultBadge.className = "cryptotool-badge is-failed";
-      setCryptoToolStatus(result.error || "处理失败", "error");
+  // 返回密文框提示：必须是含 nonce + encData 的对象
+  function syncResponseBadge() {
+    if (!cryptoToolRefs) return;
+    const text = cryptoToolRefs.responseInput.value.trim();
+    const badge = cryptoToolRefs.responseBadge;
+    if (!text) {
+      badge.textContent = "待输入";
+      badge.className = "cryptotool-badge";
       return;
     }
+    const obj = parseBodyObject(text);
+    if (obj && typeof obj === "object" && findEncNode(obj, "", 0)) {
+      badge.textContent = "返回体 · 含 encData";
+      badge.className = "cryptotool-badge is-decrypt";
+    } else {
+      badge.textContent = "缺 nonce / encData";
+      badge.className = "cryptotool-badge is-failed";
+    }
+  }
 
-    // 解密结果若是 JSON，自动缩进美化（复制/交换也拿到同一份内容）
-    let outputText = result.output;
-    if (result.mode === "decrypt") {
+  // 结果输出（JSON 自动缩进）
+  function setCryptoToolOutput(text, mode, label) {
+    let outputText = text;
+    if (mode === "decrypt") {
       const parsed = tryParseJsonValue(outputText);
       if (parsed != null) {
         try {
@@ -5063,35 +4957,100 @@
       }
     }
     cryptoToolRefs.output.value = outputText;
-    const label =
-      result.mode === "decrypt"
-        ? "已解密" + (result.signer && result.signer.label ? " · " + result.signer.label : "")
-        : "已加密" + (result.env ? " · " + (result.env === "prod" ? "生产公钥" : "测试公钥") : "");
-    cryptoToolRefs.resultBadge.textContent = label;
-    cryptoToolRefs.resultBadge.className = "cryptotool-badge " + (result.mode === "decrypt" ? "is-decrypt" : "is-encrypt");
-
-    // 回填会话参数：解请求信封时结果里带 session；解响应内层时把输入里的 nonce 带上
-    if (result.session) {
-      fillCryptoToolSession(result.session, null);
-    } else if (result.format === "inner" || result.format === "base64") {
-      const obj = parseBodyObject(input);
-      const hit = obj && typeof obj === "object" ? findEncNode(obj, "", 0) : null;
-      if (hit && hit.payload.nonce) fillCryptoToolSession(null, hit.payload.nonce);
-    }
-
-    let okText;
-    if (result.mode === "encrypt") {
-      okText = "加密成功。密文为请求信封 JSON，可直接用于抓包对比或接口调试。";
-    } else if (result.format === "envelope") {
-      okText =
-        "解密成功。已缓存该请求的 timestamp 与会话密钥，可直接粘贴对应响应体继续解。";
-    } else {
-      okText = "解密成功。";
-    }
-    setCryptoToolStatus(okText, "ok");
+    cryptoToolRefs.resultBadge.textContent = label || "";
+    cryptoToolRefs.resultBadge.className =
+      "cryptotool-badge" +
+      (mode === "decrypt" ? " is-decrypt" : mode === "encrypt" ? " is-encrypt" : "");
   }
 
-  // 绑定加解密 Tab 的交互（只在窗口初始化时调用一次）
+  // 当前站点密钥环境
+  function updateCryptoToolEnvBadge() {
+    if (!cryptoToolRefs || !cryptoToolRefs.env) return;
+    const el = cryptoToolRefs.env;
+    const env = currentCryptoEnv();
+    const signers = listConfiguredSigners(env);
+    el.className = "cryptotool-env " + (env === "prod" ? "is-prod" : "is-test");
+    el.textContent =
+      "当前站点：" +
+      (window.location.hostname || "unknown") +
+      " · " +
+      (env === "prod" ? "生产环境" : "测试环境") +
+      " · " +
+      (signers.length ? "私钥可用（解密时自动匹配）" : "未配置私钥（只能加密）");
+  }
+
+  function clearCryptoToolResult() {
+    cryptoToolRefs.output.value = "";
+    cryptoToolRefs.resultBadge.textContent = "";
+    cryptoToolRefs.resultBadge.className = "cryptotool-badge";
+    setCryptoToolStatus("", "");
+  }
+
+  // 【请求】解密
+  function runRequestDecrypt() {
+    const r = decryptRequestInput(cryptoToolRefs.requestInput.value);
+    if (!r.ok) {
+      clearCryptoToolResult();
+      cryptoToolRefs.resultBadge.textContent = "失败";
+      cryptoToolRefs.resultBadge.className = "cryptotool-badge is-failed";
+      setCryptoToolStatus(r.error, "error");
+      return;
+    }
+    setCryptoToolOutput(
+      r.plain,
+      "decrypt",
+      "已解密" + (r.signer && r.signer.label ? " · " + r.signer.label : "")
+    );
+    setCryptoToolStatus(
+      "请求解密成功。timestamp=" +
+        r.session.timestamp +
+        " 已记录，可用于解对应返回体。",
+      "ok"
+    );
+  }
+
+  // 【请求】加密
+  function runRequestEncrypt() {
+    const r = encryptRequestInput(cryptoToolRefs.requestInput.value);
+    if (!r.ok) {
+      clearCryptoToolResult();
+      cryptoToolRefs.resultBadge.textContent = "失败";
+      cryptoToolRefs.resultBadge.className = "cryptotool-badge is-failed";
+      setCryptoToolStatus(r.error, "error");
+      return;
+    }
+    setCryptoToolOutput(
+      r.output,
+      "encrypt",
+      "已加密 · " + (r.env === "prod" ? "生产公钥" : "测试公钥")
+    );
+    setCryptoToolStatus("加密成功。密文为请求信封 JSON，可直接用于抓包对比或接口调试。", "ok");
+  }
+
+  // 【返回】解密：请求 + 返回 双输入
+  function runResponseDecrypt() {
+    const r = decryptResponseInput(
+      cryptoToolRefs.requestInput.value,
+      cryptoToolRefs.responseInput.value
+    );
+    if (!r.ok) {
+      clearCryptoToolResult();
+      cryptoToolRefs.resultBadge.textContent = "失败";
+      cryptoToolRefs.resultBadge.className = "cryptotool-badge is-failed";
+      setCryptoToolStatus(r.error, "error");
+      return;
+    }
+    setCryptoToolOutput(
+      r.plain,
+      "decrypt",
+      "已解密" + (r.signer && r.signer.label ? " · " + r.signer.label : "")
+    );
+    setCryptoToolStatus(
+      "返回解密成功（复用请求会话：timestamp=" + r.session.timestamp + "）。",
+      "ok"
+    );
+  }
+
   function initCryptoToolTab() {
     if (!monitorWindow || monitorWindow.closed) return;
     const doc = monitorWindow.document;
@@ -5101,32 +5060,43 @@
     cryptoToolRefs = {
       panel: panel,
       env: doc.getElementById("cryptotool-env"),
-      input: doc.getElementById("cryptotool-input"),
+      requestInput: doc.getElementById("cryptotool-request"),
+      responseInput: doc.getElementById("cryptotool-response"),
+      requestBadge: doc.getElementById("cryptotool-request-badge"),
+      responseBadge: doc.getElementById("cryptotool-response-badge"),
       output: doc.getElementById("cryptotool-output"),
-      inputBadge: doc.getElementById("cryptotool-input-badge"),
       resultBadge: doc.getElementById("cryptotool-result-badge"),
-      run: doc.getElementById("cryptotool-run"),
+      status: doc.getElementById("cryptotool-status"),
+      runDecrypt: doc.getElementById("cryptotool-request-decrypt"),
+      runEncrypt: doc.getElementById("cryptotool-request-encrypt"),
+      runResponse: doc.getElementById("cryptotool-response-decrypt"),
       swap: doc.getElementById("cryptotool-swap"),
       clear: doc.getElementById("cryptotool-clear"),
       copy: doc.getElementById("cryptotool-copy"),
-      status: doc.getElementById("cryptotool-status"),
-      advanced: doc.getElementById("cryptotool-advanced"),
-      timestamp: doc.getElementById("cryptotool-timestamp"),
-      nonce: doc.getElementById("cryptotool-nonce"),
-      sessionKey: doc.getElementById("cryptotool-sessionkey"),
-      version: doc.getElementById("cryptotool-version"),
     };
-    if (!cryptoToolRefs.input || !cryptoToolRefs.output) return;
+    if (!cryptoToolRefs.requestInput || !cryptoToolRefs.output) return;
 
-    cryptoToolRefs.input.addEventListener("input", syncCryptoToolDetect);
-    cryptoToolRefs.input.addEventListener("keydown", (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-        e.preventDefault();
-        runCryptoTool();
-      }
+    cryptoToolRefs.requestInput.addEventListener("input", () => {
+      syncRequestBadge();
+      syncResponseBadge();
     });
+    cryptoToolRefs.responseInput.addEventListener("input", syncResponseBadge);
 
-    cryptoToolRefs.run.addEventListener("click", runCryptoTool);
+    // Ctrl+Enter：在请求框执行请求解密；在返回框执行返回解密
+    const bindEnter = (el, fn) => {
+      el.addEventListener("keydown", (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+          e.preventDefault();
+          fn();
+        }
+      });
+    };
+    bindEnter(cryptoToolRefs.requestInput, runRequestDecrypt);
+    bindEnter(cryptoToolRefs.responseInput, runResponseDecrypt);
+
+    cryptoToolRefs.runDecrypt.addEventListener("click", runRequestDecrypt);
+    cryptoToolRefs.runEncrypt.addEventListener("click", runRequestEncrypt);
+    cryptoToolRefs.runResponse.addEventListener("click", runResponseDecrypt);
 
     cryptoToolRefs.swap.addEventListener("click", () => {
       const out = cryptoToolRefs.output.value;
@@ -5134,21 +5104,20 @@
         setCryptoToolStatus("结果为空，没有可交换的内容", "error");
         return;
       }
-      cryptoToolRefs.input.value = out;
-      cryptoToolRefs.output.value = "";
-      cryptoToolRefs.resultBadge.textContent = "";
-      cryptoToolRefs.resultBadge.className = "cryptotool-badge";
-      syncCryptoToolDetect();
-      setCryptoToolStatus("已将结果移到输入框", "");
+      cryptoToolRefs.requestInput.value = out;
+      cryptoToolRefs.responseInput.value = "";
+      clearCryptoToolResult();
+      syncRequestBadge();
+      syncResponseBadge();
+      setCryptoToolStatus("已将结果移到「请求」输入框", "");
     });
 
     cryptoToolRefs.clear.addEventListener("click", () => {
-      cryptoToolRefs.input.value = "";
-      cryptoToolRefs.output.value = "";
-      cryptoToolRefs.resultBadge.textContent = "";
-      cryptoToolRefs.resultBadge.className = "cryptotool-badge";
-      setCryptoToolStatus("", "");
-      syncCryptoToolDetect();
+      cryptoToolRefs.requestInput.value = "";
+      cryptoToolRefs.responseInput.value = "";
+      clearCryptoToolResult();
+      syncRequestBadge();
+      syncResponseBadge();
     });
 
     cryptoToolRefs.copy.addEventListener("click", () => {
@@ -5160,7 +5129,8 @@
       setCryptoToolStatus("已复制结果", "ok");
     });
 
-    syncCryptoToolDetect();
+    syncRequestBadge();
+    syncResponseBadge();
     updateCryptoToolEnvBadge();
     setCryptoToolStatus("", "");
   }

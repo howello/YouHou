@@ -182,8 +182,21 @@
     }
   }
 
-  // 加解密工具最近一次解出会话（用于「先粘请求信封、再粘响应内层」的连续解密）
-  let cryptoToolSession = null;
+  // 深度优先查找「请求信封」节点（支持被外层包装的报文）
+  function findEnvelopeNode(value, depth) {
+    depth = depth || 0;
+    if (depth > 12 || value == null || typeof value !== "object") return null;
+    if (!Array.isArray(value) && isEnvelopeObject(value)) return value;
+    const keys = Object.keys(value);
+    for (let i = 0; i < keys.length; i++) {
+      const child = value[keys[i]];
+      if (child && typeof child === "object") {
+        const hit = findEnvelopeNode(child, depth + 1);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  }
 
   // 是否像「密文 Base64」：标准 Base64 字母表、长度足够，且明显不是普通英文单词拼成的文本。
   // 英文句子恰好只含字母时也满足 Base64 规则，用「连续 4 字符无分隔 + 长度」做保守判断。
@@ -199,192 +212,128 @@
   }
 
   /**
-   * 加解密工具：输入 → 输出（自动判断方向）
-   *   - 请求信封 JSON       → 解密为明文，并缓存会话（timestamp + sessionKey）
-   *   - 响应外包装/内层     → 用会话（或手动填写的 timestamp + sessionKey）解密
-   *   - 其它 JSON / 文本    → 按当前环境公钥加密为请求信封 JSON
-   *
-   * options: { env, timestamp, version, sessionKey }
-   * 返回 { ok, mode: "encrypt"|"decrypt", format, output, signer, env, error }
+   * 【请求】解密：输入请求密文（信封），输出明文
+   * 支持外层包装（自动深度查找信封节点）
+   * 返回 { ok, plain, plainObject, session, signer, error }
    */
-  function transformCryptoInput(text, options) {
-    options = options || {};
+  function decryptRequestInput(text, env) {
     const input = String(text == null ? "" : text).trim();
-    if (!input) return { ok: false, error: "请输入要加解密的内容" };
+    if (!input) return { ok: false, error: "请输入请求密文（请求信封 JSON）" };
 
-    const useEnv = options.env || currentCryptoEnv();
     const obj = parseBodyObject(input);
+    const envelope = obj && typeof obj === "object" ? findEnvelopeNode(obj, 0) : null;
+    if (!envelope) {
+      return {
+        ok: false,
+        error: "不是请求信封：需要包含 version / timestamp / encKey / nonce / encData",
+      };
+    }
 
-    // ---------- 1) 解密：请求信封 ----------
-    if (obj && typeof obj === "object" && !Array.isArray(obj) && isEnvelopeObject(obj)) {
-      const r = decryptRequestBody(obj, useEnv, { manual: true });
-      if (!r.ok) return { ok: false, mode: "decrypt", format: "envelope", error: r.error };
-      // 缓存会话：紧接着粘响应内层时可直接解密
-      cryptoToolSession = {
+    const useEnv = env || currentCryptoEnv();
+    const r = decryptRequestBody(envelope, useEnv, { manual: true });
+    if (!r.ok) return { ok: false, error: r.error };
+
+    return {
+      ok: true,
+      plain: r.plain,
+      plainObject: r.plainObject,
+      session: {
         timestamp: r.session.timestamp,
         version: r.session.version,
         sessionKey: bytesToBase64(r.session.key),
-      };
-      return {
-        ok: true,
-        mode: "decrypt",
-        format: "envelope",
-        output: r.plain,
-        plain: r.plain,
-        signer: r.signer,
-        session: cryptoToolSession,
-      };
-    }
-
-    // ---------- 2) 解密：响应外包装 / 内层 ----------
-    if (obj && typeof obj === "object" && !Array.isArray(obj)) {
-      const hit = findEncNode(obj, "", 0);
-      if (hit) {
-        // 嵌套的请求信封（如 { data: { version, timestamp, encKey, ... } }）
-        if (isEnvelopeObject(hit.payload)) {
-          const r = decryptRequestBody(hit.payload, useEnv, { manual: true });
-          if (!r.ok) return { ok: false, mode: "decrypt", format: "envelope", error: r.error };
-          cryptoToolSession = {
-            timestamp: r.session.timestamp,
-            version: r.session.version,
-            sessionKey: bytesToBase64(r.session.key),
-          };
-          return {
-            ok: true,
-            mode: "decrypt",
-            format: "envelope",
-            output: r.plain,
-            plain: r.plain,
-            signer: r.signer,
-            session: cryptoToolSession,
-          };
-        }
-        const r = decryptInnerInput(hit.payload, options, useEnv);
-        if (!r.ok) return { ok: false, mode: "decrypt", format: "inner", error: r.error };
-        return {
-          ok: true,
-          mode: "decrypt",
-          format: "inner",
-          output: r.plain,
-          plain: r.plain,
-          signer: r.signer,
-        };
-      }
-      // 普通 JSON → 加密
-      return encryptInputObject(obj, useEnv);
-    }
-
-    // ---------- 3) 裸 Base64 密文：按响应内层尝试（必须能确定 AAD 与会话） ----------
-    const compact = input.replace(/\s+/g, "");
-    if (looksLikeCipherBase64(compact)) {
-      const r = decryptInnerInput({ encData: compact, nonce: options.nonce }, options, useEnv);
-      if (r.ok) {
-        return {
-          ok: true,
-          mode: "decrypt",
-          format: "base64",
-          output: r.plain,
-          plain: r.plain,
-          signer: r.signer,
-        };
-      }
-      return {
-        ok: false,
-        mode: "decrypt",
-        format: "base64",
-        error:
-          "看起来是 Base64 密文，但信息不足：" +
-          r.error +
-          "。请粘贴完整的请求信封 JSON 或响应内层对象（含 nonce / encData）。",
-      };
-    }
-
-    // ---------- 4) 其它（纯文本 / 数字等） → 加密 ----------
-    return encryptInputObject(input, useEnv);
-  }
-
-  // 明文 → 请求信封 JSON（工具输出）
-  function encryptInputObject(value, env) {
-    const r = encryptRequestBody(value, env);
-    if (!r.ok) return { ok: false, mode: "encrypt", error: r.error };
-    return {
-      ok: true,
-      mode: "encrypt",
-      format: "envelope",
-      output: JSON.stringify(r.envelope, null, 2),
-      envelope: r.envelope,
-      env: r.env,
-      plain: r.plain,
+      },
+      signer: r.signer,
+      env: useEnv,
     };
   }
 
   /**
-   * 解密「响应内层」：AAD = <version>|<请求 timestamp>|RES
-   * options: { timestamp, version, sessionKey, nonce }
-   * 未显式提供 timestamp / sessionKey 时，回退到「最近一次解出的请求会话」——
-   * 这样「先解请求信封、再解响应体」不用手工抄参数。
+   * 【请求】加密：输入明文，输出请求信封 JSON
+   * 返回 { ok, envelope, output, plain, env, error }
    */
-  function decryptInnerInput(inner, options, env) {
-    options = options || {};
-    const cached = cryptoToolSession;
+  function encryptRequestInput(text, env) {
+    const input = String(text == null ? "" : text).trim();
+    if (!input) return { ok: false, error: "请输入要加密的明文" };
+    const obj = tryParseJsonValue(input);
+    const r = encryptRequestBody(obj != null ? obj : input, env || currentCryptoEnv());
+    if (!r.ok) return { ok: false, error: r.error };
+    return {
+      ok: true,
+      envelope: r.envelope,
+      output: JSON.stringify(r.envelope, null, 2),
+      plain: r.plain,
+      env: r.env,
+    };
+  }
+
+  /**
+   * 【返回】解密：必须同时提供「请求密文」与「返回密文」
+   * 请求密文用于解出会话密钥（响应复用请求的会话），返回密文才是被解密的内容。
+   * 返回 { ok, plain, plainObject, session, signer, requestPlain, error }
+   */
+  function decryptResponseInput(requestText, responseText, env) {
+    const reqInput = String(requestText == null ? "" : requestText).trim();
+    const respInput = String(responseText == null ? "" : responseText).trim();
+    if (!reqInput && !respInput) {
+      return { ok: false, error: "请先填写请求密文与返回密文" };
+    }
+    if (!reqInput) {
+      return {
+        ok: false,
+        error: "返回密文必须配合请求密文才能解密：请粘贴产生该返回的请求信封",
+      };
+    }
+    if (!respInput) {
+      return { ok: false, error: "请粘贴需要解密的返回密文" };
+    }
+
     const useEnv = env || currentCryptoEnv();
-    const version = isNonEmptyString(options.version)
-      ? String(options.version)
-      : (cached && cached.version) || CRYPTO_DEFAULT_VERSION;
 
-    let timestamp = Number(options.timestamp);
-    if (!isFinite(timestamp) || timestamp <= 0) {
-      timestamp = cached ? cached.timestamp : NaN;
-    }
-    if (!isFinite(timestamp) || timestamp <= 0) {
-      return {
-        ok: false,
-        error: "缺少请求 timestamp（响应 AAD 需要它：先解一次对应的请求信封即可自动带入）",
-      };
+    // 1) 请求密文 → 会话
+    const req = decryptRequestInput(reqInput, useEnv);
+    if (!req.ok) {
+      return { ok: false, error: "请求密文解密失败：" + req.error };
     }
 
-    const nonce = isNonEmptyString(inner.nonce)
-      ? inner.nonce
-      : isNonEmptyString(options.nonce)
-      ? options.nonce
-      : "";
-    if (!nonce) return { ok: false, error: "缺少 nonce（12 字节随机数，Base64）" };
-    if (!isNonEmptyString(inner.encData)) return { ok: false, error: "缺少 encData" };
-
-    let sessionKey = null;
-    if (isNonEmptyString(options.sessionKey)) {
-      const bytes = base64ToBytes(options.sessionKey);
-      if (bytes.length !== 32) {
-        return { ok: false, error: "sessionKey 应为 32 字节（Base64 编码后 44 个字符）" };
-      }
-      sessionKey = bytes;
-    } else if (cached && cached.sessionKey) {
-      sessionKey = base64ToBytes(cached.sessionKey);
+    // 2) 返回密文 → 定位 encData 节点
+    const obj = parseBodyObject(respInput);
+    if (!obj || typeof obj !== "object") {
+      return { ok: false, error: "返回密文不是 JSON 对象" };
     }
-    if (!sessionKey) {
-      return {
-        ok: false,
-        error: "缺少会话密钥：仅凭 encData 无法还原，请先解密对应的请求信封",
-      };
+    const hit = findEncNode(obj, "", 0);
+    if (!hit) {
+      return { ok: false, error: "返回密文中没有 encData 字段" };
     }
 
+    // 3) 用请求会话解返回
     try {
-      const aad = bytesFromUtf8(version + "|" + timestamp + "|RES");
+      const aad = bytesFromUtf8(req.session.version + "|" + req.session.timestamp + "|RES");
       const plain = bytesToUtf8(
         aesGcmDecryptBytes(
-          sessionKey,
-          base64ToBytes(nonce),
+          base64ToBytes(req.session.sessionKey),
+          base64ToBytes(hit.payload.nonce),
           aad,
-          base64ToBytes(inner.encData)
+          base64ToBytes(hit.payload.encData)
         )
       );
+      const parsed = tryParseJsonValue(plain);
       return {
         ok: true,
         plain: plain,
-        signer: { env: useEnv, label: useEnv === "prod" ? "生产密钥" : "测试密钥" },
+        plainObject: parsed,
+        session: req.session,
+        requestPlain: req.plain,
+        signer: req.signer,
+        env: useEnv,
       };
     } catch (e) {
-      return { ok: false, error: e && e.message ? e.message : String(e) };
+      return {
+        ok: false,
+        error:
+          "返回体解密失败：" +
+          (e && e.message ? e.message : String(e)) +
+          "（请确认请求密文与返回密文来自同一次调用）",
+      };
     }
   }
 
