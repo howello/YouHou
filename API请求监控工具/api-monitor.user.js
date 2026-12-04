@@ -5545,9 +5545,14 @@
         return node;
       }
 
+      // 树形视图按 key 首字母排序（数组保持原序）；原文视图仍是原始顺序
       const entries = Array.isArray(val)
         ? val.map((item, i) => [i, item])
-        : Object.keys(val).map((k) => [k, val[k]]);
+        : Object.keys(val)
+            .sort((a, b) =>
+              a.localeCompare(b, undefined, { sensitivity: "base", numeric: true })
+            )
+            .map((k) => [k, val[k]]);
 
       // 空容器直接内联显示 {} / []，不生成可折叠节点
       if (entries.length === 0) {
@@ -5893,11 +5898,30 @@
     }
 
     // 内容转文本（复制 / 原文视图使用）
+    // 递归按 key 首字母排序（数组保序），与树形视图展示顺序一致
+    function sortDeep(value) {
+      if (Array.isArray(value)) return value.map(sortDeep);
+      if (value && typeof value === "object") {
+        const out = {};
+        Object.keys(value)
+          .sort((a, b) =>
+            a.localeCompare(b, undefined, { sensitivity: "base", numeric: true })
+          )
+          .forEach((k) => {
+            out[k] = sortDeep(value[k]);
+          });
+        return out;
+      }
+      return value;
+    }
+
+    // 复制文本：美化态复制「排序后」的 JSON，与界面所见一致
     function sourceText() {
       const cls = currentClass();
       if (cls.kind === "json") {
         try {
-          return JSON.stringify(cls.data, null, 2);
+          const data = beautified ? sortDeep(cls.data) : cls.data;
+          return JSON.stringify(data, null, 2);
         } catch (e) {
           return cls.text;
         }

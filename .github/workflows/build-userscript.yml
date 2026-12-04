@@ -1,19 +1,14 @@
-name: Build Userscript
+name: API请求监控工具打包
 
-# 只要主分支有提交就构建、备份并提交产物
+# 仅当「API请求监控工具」目录内有改动时触发；
+# 其它目录（docs/openspec 等）的提交不会触发。
 on:
   push:
     branches:
       - master
       - main
     paths:
-      - "API请求监控工具/src/**"
-      - "API请求监控工具/build.js"
-      - "API请求监控工具/backup.js"
-      - "API请求监控工具/bump-version.js"
-      - "API请求监控工具/package.json"
-      - "API请求监控工具/.gitattributes"
-      - ".gitattributes"
+      - "API请求监控工具/**"
       - ".github/workflows/build-userscript.yml"
   workflow_dispatch: {} # 支持手动触发
 
