@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         API请求监控工具
 // @namespace    http://howe.com
-// @version      2.8.6
+// @version      2.12.0
 // @author       howe
 // @description  监控网页API请求并在新窗口中显示详细信息
 // @include      *://24.*
@@ -19,8 +19,9 @@
 // ==/UserScript==
 
 (function () {
-  ("use strict");
+  "use strict";
 
+  // ========== constants.js ==========
   // API请求历史记录
   let requestHistory = [];
   // 历史记录最大保存数量
@@ -36,6 +37,15 @@
   const BASE64_MAX_DEPTH = 8;
   const BASE64_MAX_FIELDS = 200;
   const BASE64_MIN_LEN = 100;
+  // 加密字段关键字（encData / encKey）：命中即视为密文，不参与 Base64 文件识别
+  const ENC_FIELD_KEYWORDS = ["encdata", "enckey"];
+  // JSON 树渲染上限（避免超大对象阻塞 UI）
+  const JSON_VIEW_MAX_NODES = 3000;
+  const JSON_VIEW_MAX_ARRAY_ITEMS = 200;
+  const JSON_VIEW_COLLAPSE_DEPTH = 2;
+  const JSON_INLINE_STRING_MAX = 400;
+  // 响应体采集上限（超出后截断并标注，避免历史体积膨胀）
+  const RESPONSE_BODY_MAX_CHARS = 500000;
   let historyPersistTimer = null;
   // 是否开始监控
   let isMonitoring = false;
@@ -60,256 +70,666 @@
   // 监控URL关键字列表
   let monitorKeywords = [];
 
-  // ========== 浏览器端 SM4 ECB（兼容 gm-crypt 字符串密钥 + base64） ==========
-  const SM4_SBOX = [
-    0xd6, 0x90, 0xe9, 0xfe, 0xcc, 0xe1, 0x3d, 0xb7, 0x16, 0xb6, 0x14, 0xc2, 0x28, 0xfb, 0x2c, 0x05,
-    0x2b, 0x67, 0x9a, 0x76, 0x2a, 0xbe, 0x04, 0xc3, 0xaa, 0x44, 0x13, 0x26, 0x49, 0x86, 0x06, 0x99,
-    0x9c, 0x42, 0x50, 0xf4, 0x91, 0xef, 0x98, 0x7a, 0x33, 0x54, 0x0b, 0x43, 0xed, 0xcf, 0xac, 0x62,
-    0xe4, 0xb3, 0x1c, 0xa9, 0xc9, 0x08, 0xe8, 0x95, 0x80, 0xdf, 0x94, 0xfa, 0x75, 0x8f, 0x3f, 0xa6,
-    0x47, 0x07, 0xa7, 0xfc, 0xf3, 0x73, 0x17, 0xba, 0x83, 0x59, 0x3c, 0x19, 0xe6, 0x85, 0x4f, 0xa8,
-    0x68, 0x6b, 0x81, 0xb2, 0x71, 0x64, 0xda, 0x8b, 0xf8, 0xeb, 0x0f, 0x4b, 0x70, 0x56, 0x9d, 0x35,
-    0x1e, 0x24, 0x0e, 0x5e, 0x63, 0x58, 0xd1, 0xa2, 0x25, 0x22, 0x7c, 0x3b, 0x01, 0x21, 0x78, 0x87,
-    0xd4, 0x00, 0x46, 0x57, 0x9f, 0xd3, 0x27, 0x52, 0x4c, 0x36, 0x02, 0xe7, 0xa0, 0xc4, 0xc8, 0x9e,
-    0xea, 0xbf, 0x8a, 0xd2, 0x40, 0xc7, 0x38, 0xb5, 0xa3, 0xf7, 0xf2, 0xce, 0xf9, 0x61, 0x15, 0xa1,
-    0xe0, 0xae, 0x5d, 0xa4, 0x9b, 0x34, 0x1a, 0x55, 0xad, 0x93, 0x32, 0x30, 0xf5, 0x8c, 0xb1, 0xe3,
-    0x1d, 0xf6, 0xe2, 0x2e, 0x82, 0x66, 0xca, 0x60, 0xc0, 0x29, 0x23, 0xab, 0x0d, 0x53, 0x4e, 0x6f,
-    0xd5, 0xdb, 0x37, 0x45, 0xde, 0xfd, 0x8e, 0x2f, 0x03, 0xff, 0x6a, 0x72, 0x6d, 0x6c, 0x5b, 0x51,
-    0x8d, 0x1b, 0xaf, 0x92, 0xbb, 0xdd, 0xbc, 0x7f, 0x11, 0xd9, 0x5c, 0x41, 0x1f, 0x10, 0x5a, 0xd8,
-    0x0a, 0xc1, 0x31, 0x88, 0xa5, 0xcd, 0x7b, 0xbd, 0x2d, 0x74, 0xd0, 0x12, 0xb8, 0xe5, 0xb4, 0xb0,
-    0x89, 0x69, 0x97, 0x4a, 0x0c, 0x96, 0x77, 0x7e, 0x65, 0xb9, 0xf1, 0x09, 0xc5, 0x6e, 0xc6, 0x84,
-    0x18, 0xf0, 0x7d, 0xec, 0x3a, 0xdc, 0x4d, 0x20, 0x79, 0xee, 0x5f, 0x3e, 0xd7, 0xcb, 0x39, 0x48,
-  ];
-  const SM4_FK = [0xa3b1bac6, 0x56aa3350, 0x677d9197, 0xb27022dc];
-  const SM4_CK = [
-    0x00070e15, 0x1c232a31, 0x383f464d, 0x545b6269, 0x70777e85, 0x8c939aa1, 0xa8afb6bd, 0xc4cbd2d9,
-    0xe0e7eef5, 0xfc030a11, 0x181f262d, 0x343b4249, 0x50575e65, 0x6c737a81, 0x888f969d, 0xa4abb2b9,
-    0xc0c7ced5, 0xdce3eaf1, 0xf8ff060d, 0x141b2229, 0x30373e45, 0x4c535a61, 0x686f767d, 0x848b9299,
-    0xa0a7aeb5, 0xbcc3cad1, 0xd8dfe6ed, 0xf4fb0209, 0x10171e25, 0x2c333a41, 0x484f565d, 0x646b7279,
-  ];
+  // ========== crypto.js ==========
+  // ========== 纯 JS 密码学实现（RSA-2048 OAEP-SHA256 + AES-256-GCM） ==========
+  // 说明：测试环境站点是 http，WebCrypto 的 crypto.subtle 不可用，
+  // 因此这里用纯 JS 实现，保证在任意页面上下文（含 http）都能工作。
+  // 协议对齐见 docs/接口加解密说明与工具开发指导.md：
+  //   请求信封 {version, timestamp, encKey, nonce, encData}
+  //   响应内层 {code, type, message, nonce, encData}
+  //   encKey  = Base64( RSA-OAEP-SHA256(32 字节会话密钥) )
+  //   nonce   = Base64(12 字节 IV)
+  //   encData = Base64( AES-256-GCM(明文) ‖ 16 字节 tag )
+  //   AAD     = "2.0|<timestamp>|REQ" 或 "2.0|<请求timestamp>|RES"
 
-  function sm4Rotl(x, n) {
-    return ((x << n) | (x >>> (32 - n))) >>> 0;
+  const CRYPTO_DEFAULT_VERSION = "2.0";
+
+  // ---- SHA-256 ----
+  const SHA256_K = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ]);
+
+  function sha256Bytes(dataBytes) {
+    const H = new Uint32Array([
+      0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ]);
+    const len = dataBytes.length;
+    const padded = new Uint8Array(((len + 9 + 63) >> 6) << 6);
+    padded.set(dataBytes);
+    padded[len] = 0x80;
+    const dv = new DataView(padded.buffer);
+    const bitLen = len * 8;
+    dv.setUint32(padded.length - 8, Math.floor(bitLen / 0x100000000));
+    dv.setUint32(padded.length - 4, bitLen >>> 0);
+
+    const w = new Uint32Array(64);
+    for (let off = 0; off < padded.length; off += 64) {
+      for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4);
+      for (let i = 16; i < 64; i++) {
+        const a = w[i - 15];
+        const b = w[i - 2];
+        const s0 = ((a >>> 7) | (a << 25)) ^ ((a >>> 18) | (a << 14)) ^ (a >>> 3);
+        const s1 = ((b >>> 17) | (b << 15)) ^ ((b >>> 19) | (b << 13)) ^ (b >>> 10);
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+      }
+      let a = H[0], b = H[1], c = H[2], d = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+      for (let i = 0; i < 64; i++) {
+        const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+        const ch = (e & f) ^ (~e & g);
+        const t1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+        const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+        const maj = (a & b) ^ (a & c) ^ (b & c);
+        const t2 = (S0 + maj) >>> 0;
+        h = g; g = f; f = e; e = (d + t1) >>> 0;
+        d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+      }
+      H[0] = (H[0] + a) >>> 0; H[1] = (H[1] + b) >>> 0; H[2] = (H[2] + c) >>> 0; H[3] = (H[3] + d) >>> 0;
+      H[4] = (H[4] + e) >>> 0; H[5] = (H[5] + f) >>> 0; H[6] = (H[6] + g) >>> 0; H[7] = (H[7] + h) >>> 0;
+    }
+    const out = new Uint8Array(32);
+    const odv = new DataView(out.buffer);
+    for (let i = 0; i < 8; i++) odv.setUint32(i * 4, H[i]);
+    return out;
   }
-  function sm4Tau(a) {
+
+  // ---- AES（仅解密侧需要：密钥扩展 + 单块加密，用于 GCM 的 CTR 与 H） ----
+  const AES_SBOX = new Uint8Array([
+    0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+    0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+    0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+    0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+    0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+    0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+    0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+    0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+    0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+    0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+    0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+    0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+    0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+    0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+    0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+    0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16,
+  ]);
+
+  function gfMul(a, b) {
+    let p = 0;
+    let x = a;
+    let y = b;
+    for (let i = 0; i < 8; i++) {
+      if (y & 1) p ^= x;
+      const hi = x & 0x80;
+      x = (x << 1) & 0xff;
+      if (hi) x ^= 0x1b;
+      y >>>= 1;
+    }
+    return p;
+  }
+
+  function aesExpandKey256(keyBytes) {
+    const Nk = 8;
+    const Nr = 14;
+    const w = new Uint8Array(16 * (Nr + 1));
+    w.set(keyBytes.subarray(0, 32));
+    let rcon = 1;
+    for (let i = Nk; i < 4 * (Nr + 1); i++) {
+      let t0 = w[(i - 1) * 4];
+      let t1 = w[(i - 1) * 4 + 1];
+      let t2 = w[(i - 1) * 4 + 2];
+      let t3 = w[(i - 1) * 4 + 3];
+      if (i % Nk === 0) {
+        const tmp = t0;
+        t0 = AES_SBOX[t1] ^ rcon;
+        t1 = AES_SBOX[t2];
+        t2 = AES_SBOX[t3];
+        t3 = AES_SBOX[tmp];
+        rcon = ((rcon << 1) ^ (rcon & 0x80 ? 0x1b : 0)) & 0xff;
+      } else if (i % Nk === 4) {
+        t0 = AES_SBOX[t0];
+        t1 = AES_SBOX[t1];
+        t2 = AES_SBOX[t2];
+        t3 = AES_SBOX[t3];
+      }
+      w[i * 4] = w[(i - Nk) * 4] ^ t0;
+      w[i * 4 + 1] = w[(i - Nk) * 4 + 1] ^ t1;
+      w[i * 4 + 2] = w[(i - Nk) * 4 + 2] ^ t2;
+      w[i * 4 + 3] = w[(i - Nk) * 4 + 3] ^ t3;
+    }
+    return { w, Nr };
+  }
+
+  function aesEncryptBlock(block, ks) {
+    const st = new Uint8Array(block);
+    const { w, Nr } = ks;
+    for (let i = 0; i < 16; i++) st[i] ^= w[i];
+    for (let round = 1; round <= Nr; round++) {
+      for (let i = 0; i < 16; i++) st[i] = AES_SBOX[st[i]];
+      const t = new Uint8Array(st);
+      // ShiftRows（状态按列存储：st[c*4+r]）
+      st[0] = t[0]; st[1] = t[5]; st[2] = t[10]; st[3] = t[15];
+      st[4] = t[4]; st[5] = t[9]; st[6] = t[14]; st[7] = t[3];
+      st[8] = t[8]; st[9] = t[13]; st[10] = t[2]; st[11] = t[7];
+      st[12] = t[12]; st[13] = t[1]; st[14] = t[6]; st[15] = t[11];
+      if (round !== Nr) {
+        for (let c = 0; c < 4; c++) {
+          const a0 = st[c * 4];
+          const a1 = st[c * 4 + 1];
+          const a2 = st[c * 4 + 2];
+          const a3 = st[c * 4 + 3];
+          st[c * 4] = gfMul(a0, 2) ^ gfMul(a1, 3) ^ a2 ^ a3;
+          st[c * 4 + 1] = a0 ^ gfMul(a1, 2) ^ gfMul(a2, 3) ^ a3;
+          st[c * 4 + 2] = a0 ^ a1 ^ gfMul(a2, 2) ^ gfMul(a3, 3);
+          st[c * 4 + 3] = gfMul(a0, 3) ^ a1 ^ a2 ^ gfMul(a3, 2);
+        }
+      }
+      for (let i = 0; i < 16; i++) st[i] ^= w[round * 16 + i];
+    }
+    return st;
+  }
+
+  // ---- GCM ----
+  function gcmGfMul128(X, Y) {
+    const Z = new Uint8Array(16);
+    const V = new Uint8Array(Y);
+    for (let i = 0; i < 128; i++) {
+      if ((X[i >> 3] >> (7 - (i & 7))) & 1) {
+        for (let j = 0; j < 16; j++) Z[j] ^= V[j];
+      }
+      const lsb = V[15] & 1;
+      for (let j = 15; j > 0; j--) {
+        V[j] = ((V[j] >> 1) | ((V[j - 1] & 1) << 7)) & 0xff;
+      }
+      V[0] = (V[0] >> 1) & 0xff;
+      if (lsb) V[0] ^= 0xe1;
+    }
+    return Z;
+  }
+
+  function gcmGhash(H, aadBytes, ctBytes) {
+    let X = new Uint8Array(16);
+    const feed = (bytes) => {
+      for (let off = 0; off < bytes.length; off += 16) {
+        const blk = new Uint8Array(16);
+        blk.set(bytes.subarray(off, Math.min(off + 16, bytes.length)));
+        for (let i = 0; i < 16; i++) X[i] ^= blk[i];
+        X = gcmGfMul128(X, H);
+      }
+    };
+    feed(aadBytes);
+    feed(ctBytes);
+    // GCM 规范：长度块记录的是 **比特** 数（左 64 位 AAD，右 64 位密文）
+    const lenBlock = new Uint8Array(16);
+    const dv = new DataView(lenBlock.buffer);
+    const aadBitsHi = Math.floor((aadBytes.length * 8) / 0x100000000);
+    const aadBitsLo = (aadBytes.length * 8) >>> 0;
+    const ctBitsHi = Math.floor((ctBytes.length * 8) / 0x100000000);
+    const ctBitsLo = (ctBytes.length * 8) >>> 0;
+    dv.setUint32(0, aadBitsHi);
+    dv.setUint32(4, aadBitsLo);
+    dv.setUint32(8, ctBitsHi);
+    dv.setUint32(12, ctBitsLo);
+    for (let i = 0; i < 16; i++) X[i] ^= lenBlock[i];
+    return gcmGfMul128(X, H);
+  }
+
+  function gcmInc32(block) {
+    const out = new Uint8Array(block);
+    let c = 1;
+    for (let i = 15; i >= 12; i--) {
+      const v = out[i] + c;
+      out[i] = v & 0xff;
+      c = v >> 8;
+    }
+    return out;
+  }
+
+  // AES-256-GCM 解密；sealed = 密文 ‖ tag
+  function aesGcmDecryptBytes(keyBytes, nonceBytes, aadBytes, sealedBytes) {
+    if (keyBytes.length !== 32) throw new Error("AES 密钥必须 32 字节");
+    if (nonceBytes.length !== 12) throw new Error("nonce 必须 12 字节，实际 " + nonceBytes.length);
+    if (sealedBytes.length < 16) throw new Error("密文长度不足，缺少 GCM tag");
+    const ks = aesExpandKey256(keyBytes);
+    const H = aesEncryptBlock(new Uint8Array(16), ks);
+    const ct = sealedBytes.subarray(0, sealedBytes.length - 16);
+    const tag = sealedBytes.subarray(sealedBytes.length - 16);
+
+    const J0 = new Uint8Array(16);
+    J0.set(nonceBytes);
+    J0[15] = 1;
+
+    const S = gcmGhash(H, aadBytes, ct);
+    const ej0 = aesEncryptBlock(J0, ks);
+    let diff = 0;
+    for (let i = 0; i < 16; i++) diff |= (S[i] ^ ej0[i]) ^ tag[i];
+    if (diff !== 0) {
+      throw new Error("AES-GCM 完整性校验失败（密钥、AAD 或密文不匹配）");
+    }
+
+    const out = new Uint8Array(ct.length);
+    let counter = gcmInc32(J0);
+    for (let off = 0; off < ct.length; off += 16) {
+      const stream = aesEncryptBlock(counter, ks);
+      const n = Math.min(16, ct.length - off);
+      for (let i = 0; i < n; i++) out[off + i] = ct[off + i] ^ stream[i];
+      counter = gcmInc32(counter);
+    }
+    return out;
+  }
+
+  // ---- DER（PKCS#8 / PKCS#1 私钥解析） ----
+  function derReadNode(bytes, pos) {
+    const tag = bytes[pos];
+    let len = bytes[pos + 1];
+    let p = pos + 2;
+    if (len & 0x80) {
+      const n = len & 0x7f;
+      len = 0;
+      for (let i = 0; i < n; i++) len = len * 256 + bytes[p++];
+    }
+    return { tag, len, start: p, end: p + len, next: p + len };
+  }
+
+  function derChildren(bytes, node) {
+    const out = [];
+    let p = node.start;
+    while (p < node.end) {
+      const child = derReadNode(bytes, p);
+      out.push(child);
+      p = child.next;
+    }
+    return out;
+  }
+
+  function bytesToBigInt(bytes) {
+    // 必须带 0x 前缀：BigInt("000ee1") 会按十进制解析，遇到 a-f 直接抛错
+    let hex = "0x0";
+    for (let i = 0; i < bytes.length; i++) hex += bytes[i].toString(16).padStart(2, "0");
+    return BigInt(hex);
+  }
+
+  function bigIntToFixedBytes(n, len) {
+    let hex = n.toString(16);
+    if (hex.length % 2) hex = "0" + hex;
+    const raw = new Uint8Array(hex.length / 2);
+    for (let i = 0; i < raw.length; i++) raw[i] = parseInt(hex.substr(i * 2, 2), 16);
+    const out = new Uint8Array(len);
+    const copyLen = Math.min(raw.length, len);
+    out.set(raw.subarray(raw.length - copyLen), len - copyLen);
+    return out;
+  }
+
+  // RSA 私钥：支持 PKCS#8（BEGIN PRIVATE KEY）与 PKCS#1（BEGIN RSA PRIVATE KEY）
+  function parseRsaPrivateKey(pemText) {
+    const pem = String(pemText || "").trim();
+    if (!pem) throw new Error("私钥为空");
+    const isPkcs1 = /BEGIN RSA PRIVATE KEY/.test(pem);
+    if (!/BEGIN [A-Z ]*PRIVATE KEY/.test(pem)) {
+      throw new Error("私钥格式不正确，应为 PEM（BEGIN ... PRIVATE KEY）");
+    }
+    const body = pem
+      .replace(/-----BEGIN [^-]+-----/g, "")
+      .replace(/-----END [^-]+-----/g, "")
+      .replace(/\s+/g, "");
+    const der = base64ToBytes(body);
+    const root = derReadNode(der, 0);
+    let rsaNode = root;
+    if (!isPkcs1) {
+      const kids = derChildren(der, root);
+      const octet = kids.find((c) => c.tag === 0x04);
+      if (!octet) throw new Error("PKCS#8 结构异常：未找到私钥数据段");
+      rsaNode = derReadNode(der, octet.start);
+    }
+    const parts = derChildren(der, rsaNode);
+    // RSAPrivateKey ::= SEQUENCE { version, n, e, d, p, q, dp, dq, qinv }
+    if (parts.length < 4) throw new Error("RSA 私钥结构异常");
+    const n = bytesToBigInt(der.subarray(parts[1].start, parts[1].end));
+    const d = bytesToBigInt(der.subarray(parts[3].start, parts[3].end));
+    if (n <= 0n || d <= 0n) throw new Error("RSA 私钥数值无效");
+    const k = Math.ceil(n.toString(16).length / 2);
+    if (k < 128) throw new Error("RSA 密钥长度过短（" + k * 8 + " bit）");
+    return { n, d, k, bits: k * 8 };
+  }
+
+  // ---- RSA-OAEP(SHA-256) ----
+  function bigIntModPow(base, exp, mod) {
+    let result = 1n;
+    let b = base % mod;
+    let e = exp;
+    while (e > 0n) {
+      if (e & 1n) result = (result * b) % mod;
+      b = (b * b) % mod;
+      e >>= 1n;
+    }
+    return result;
+  }
+
+  function mgf1Sha256(seed, len) {
+    const out = new Uint8Array(len);
+    let counter = 0;
+    let off = 0;
+    while (off < len) {
+      const input = new Uint8Array(seed.length + 4);
+      input.set(seed);
+      input[seed.length] = (counter >>> 24) & 0xff;
+      input[seed.length + 1] = (counter >>> 16) & 0xff;
+      input[seed.length + 2] = (counter >>> 8) & 0xff;
+      input[seed.length + 3] = counter & 0xff;
+      const h = sha256Bytes(input);
+      const n = Math.min(h.length, len - off);
+      out.set(h.subarray(0, n), off);
+      off += n;
+      counter++;
+    }
+    return out;
+  }
+
+  function rsaOaepSha256Decrypt(cipherBytes, key) {
+    const { n, d, k } = key;
+    if (cipherBytes.length !== k) {
+      throw new Error(
+        "RSA 密文长度不匹配：密文 " + cipherBytes.length * 8 + " bit，" +
+        "当前私钥 " + k * 8 + " bit —— 请检查是否配置了另一个环境的私钥"
+      );
+    }
+    const c = bytesToBigInt(cipherBytes);
+    if (c >= n) {
+      throw new Error(
+        "RSA 密文超出模数范围：当前私钥与站点公钥不配对" +
+        "（该站点可能使用的是另一环境的密钥，请改成对应环境的私钥）"
+      );
+    }
+    const m = bigIntModPow(c, d, n);
+    const EM = bigIntToFixedBytes(m, k);
+    const hLen = 32;
+    // 用不配对的私钥解 encKey，结果会呈随机字节，通常在此处就暴露
+    if (EM[0] !== 0x00) {
+      throw new Error(
+        "RSA 解密失败：私钥与站点公钥不配对（可能用了另一环境的私钥）"
+      );
+    }
+
+    const maskedSeed = EM.subarray(1, 1 + hLen);
+    const maskedDB = EM.subarray(1 + hLen);
+    const seedMask = mgf1Sha256(maskedDB, hLen);
+    const seed = new Uint8Array(hLen);
+    for (let i = 0; i < hLen; i++) seed[i] = maskedSeed[i] ^ seedMask[i];
+
+    const dbMask = mgf1Sha256(seed, k - hLen - 1);
+    const DB = new Uint8Array(k - hLen - 1);
+    for (let i = 0; i < DB.length; i++) DB[i] = maskedDB[i] ^ dbMask[i];
+
+    const lHash = sha256Bytes(new Uint8Array(0));
+    for (let i = 0; i < hLen; i++) {
+      if (DB[i] !== lHash[i]) {
+        throw new Error(
+          "私钥与站点公钥不配对（RSA-OAEP 校验失败）：请确认使用的是当前环境对应的私钥"
+        );
+      }
+    }
+
+    let idx = hLen;
+    while (idx < DB.length && DB[idx] === 0x00) idx++;
+    if (idx >= DB.length || DB[idx] !== 0x01) throw new Error("OAEP 填充结构错误");
+    return DB.subarray(idx + 1);
+  }
+
+  // AES-256-GCM 加密；返回 密文 ‖ tag
+  function aesGcmEncryptBytes(keyBytes, nonceBytes, aadBytes, plainBytes) {
+    if (keyBytes.length !== 32) throw new Error("AES 密钥必须 32 字节");
+    if (nonceBytes.length !== 12) throw new Error("nonce 必须 12 字节");
+    const ks = aesExpandKey256(keyBytes);
+    const H = aesEncryptBlock(new Uint8Array(16), ks);
+    const J0 = new Uint8Array(16);
+    J0.set(nonceBytes);
+    J0[15] = 1;
+
+    const ct = new Uint8Array(plainBytes.length);
+    let counter = gcmInc32(J0);
+    for (let off = 0; off < plainBytes.length; off += 16) {
+      const stream = aesEncryptBlock(counter, ks);
+      const n = Math.min(16, plainBytes.length - off);
+      for (let i = 0; i < n; i++) ct[off + i] = plainBytes[off + i] ^ stream[i];
+      counter = gcmInc32(counter);
+    }
+
+    const S = gcmGhash(H, aadBytes, ct);
+    const ej0 = aesEncryptBlock(J0, ks);
+    const tag = new Uint8Array(16);
+    for (let i = 0; i < 16; i++) tag[i] = S[i] ^ ej0[i];
+
+    const out = new Uint8Array(ct.length + 16);
+    out.set(ct);
+    out.set(tag, ct.length);
+    return out;
+  }
+
+  // 安全随机字节（优先 crypto.getRandomValues，退化到 Math.random）
+  function randomBytesSecure(len) {
+    const out = new Uint8Array(len);
+    try {
+      if (typeof crypto !== "undefined" && crypto.getRandomValues) {
+        crypto.getRandomValues(out);
+        return out;
+      }
+    } catch (e) {
+      /* 退化到下面的方式 */
+    }
+    for (let i = 0; i < len; i++) out[i] = Math.floor(Math.random() * 256);
+    return out;
+  }
+
+  // 从 SPKI DER 中取出模数 n（RSA PublicKey ::= SEQUENCE { n, e }）
+  function rsaPublicKeyModulusFromSpki(spkiDer) {
+    const root = derReadNode(spkiDer, 0);
+    const kids = derChildren(spkiDer, root);
+    // SubjectPublicKeyInfo: [algorithm(SEQUENCE), subjectPublicKey(BIT STRING)]
+    const bitStringNode = kids.find((c) => c.tag === 0x03);
+    if (!bitStringNode) throw new Error("公钥 DER 缺少 BIT STRING");
+    // BIT STRING 首个字节是未使用位数（通常 0）
+    const innerStart = bitStringNode.start + 1;
+    const rsaKeyNode = derReadNode(spkiDer, innerStart);
+    const rsaKids = derChildren(spkiDer, rsaKeyNode);
+    if (rsaKids.length < 2) throw new Error("RSA 公钥结构异常");
+    const n = bytesToBigInt(spkiDer.subarray(rsaKids[0].start, rsaKids[0].end));
+    const k = Math.ceil(n.toString(16).length / 2);
+    return { n, k };
+  }
+
+  function bigIntToBytesUnsigned(n) {
+    let hex = n.toString(16);
+    if (hex.length % 2) hex = "0" + hex;
+    const out = new Uint8Array(hex.length / 2);
+    for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
+    return out;
+  }
+
+  // RSA-OAEP-SHA256 加密（使用公钥 SPKI）
+  function rsaOaepSha256Encrypt(messageBytes, pubSpki) {
+    const { n, k } = rsaPublicKeyModulusFromSpki(pubSpki.der || pubSpki);
+    const hLen = 32;
+    if (messageBytes.length > k - 2 * hLen - 2) {
+      throw new Error("明文过长，无法用该 RSA 密钥加密");
+    }
+    // DB = lHash ‖ PS(全 0) ‖ 0x01 ‖ M，其中 PS 长度 = k - mLen - 2*hLen - 2
+    const lHash = sha256Bytes(new Uint8Array(0));
+    const DB = new Uint8Array(k - hLen - 1);
+    DB.set(lHash, 0);
+    const psLen = k - messageBytes.length - 2 * hLen - 2;
+    DB[hLen + psLen] = 0x01; // 分隔符
+    DB.set(messageBytes, DB.length - messageBytes.length);
+
+    const seed = randomBytesSecure(hLen);
+    const dbMask = mgf1Sha256(seed, k - hLen - 1);
+    const maskedDB = new Uint8Array(DB.length);
+    for (let i = 0; i < DB.length; i++) maskedDB[i] = DB[i] ^ dbMask[i];
+    const seedMask = mgf1Sha256(maskedDB, hLen);
+    const maskedSeed = new Uint8Array(hLen);
+    for (let i = 0; i < hLen; i++) maskedSeed[i] = seed[i] ^ seedMask[i];
+
+    const EM = new Uint8Array(k);
+    EM.set(maskedSeed, 1);
+    EM.set(maskedDB, 1 + hLen);
+
+    const m = bytesToBigInt(EM);
+    const e = 65537n;
+    const c = bigIntModPow(m, e, n);
+    return bigIntToFixedBytes(c, k);
+  }
+
+  // ---- 会话与信封 ----
+  // 判断是否形如请求信封（必须有 version/timestamp/encKey/nonce/encData）
+  function isEnvelopeObject(obj) {
     return (
-      ((SM4_SBOX[(a >>> 24) & 0xff] << 24) |
-        (SM4_SBOX[(a >>> 16) & 0xff] << 16) |
-        (SM4_SBOX[(a >>> 8) & 0xff] << 8) |
-        SM4_SBOX[a & 0xff]) >>>
-      0
+      obj &&
+      typeof obj === "object" &&
+      !Array.isArray(obj) &&
+      isNonEmptyString(obj.encKey) &&
+      isNonEmptyString(obj.nonce) &&
+      isNonEmptyString(obj.encData)
     );
   }
-  function sm4L(b) {
-    return (b ^ sm4Rotl(b, 2) ^ sm4Rotl(b, 10) ^ sm4Rotl(b, 18) ^ sm4Rotl(b, 24)) >>> 0;
+
+  // 由请求信封解出会话（RSA 解 encKey），返回 { key, version, timestamp }
+  function createSessionFromEnvelope(envelope, key) {
+    if (!key) throw new Error("未配置私钥");
+    if (!isEnvelopeObject(envelope)) throw new Error("不是加密信封结构");
+    const version = isNonEmptyString(envelope.version)
+      ? envelope.version
+      : CRYPTO_DEFAULT_VERSION;
+    const timestamp = Number(envelope.timestamp);
+    if (!isFinite(timestamp) || timestamp <= 0) throw new Error("信封 timestamp 无效");
+
+    const encKeyBytes = base64ToBytes(envelope.encKey);
+    const sessionKey = rsaOaepSha256Decrypt(encKeyBytes, key);
+    if (sessionKey.length !== 32) {
+      throw new Error("会话密钥长度异常（" + sessionKey.length + " 字节）");
+    }
+    return { key: sessionKey, version: version, timestamp: timestamp };
   }
-  function sm4LPrime(b) {
-    return (b ^ sm4Rotl(b, 13) ^ sm4Rotl(b, 23)) >>> 0;
+
+  /**
+   * 用多把私钥依次尝试解出会话密钥（方案 A：自动识别）
+   * 返回 { ok, session, signer, error, tried }
+   *   signer — 实际生效的 { env, label }
+   */
+  function createSessionWithAnyKey(envelope, signers) {
+    if (!signers || !signers.length) {
+      return { ok: false, error: "没有可用的私钥", tried: [] };
+    }
+    const tried = [];
+    for (let i = 0; i < signers.length; i++) {
+      const s = signers[i];
+      try {
+        const session = createSessionFromEnvelope(envelope, s.key);
+        return { ok: true, session: session, signer: s, tried: tried };
+      } catch (e) {
+        tried.push({
+          label: s.label,
+          env: s.env,
+          error: e && e.message ? e.message : String(e),
+        });
+      }
+    }
+    // 全部失败：优先展示更有信息量的错误（私钥不配对 > 其它）
+    const mismatch = tried.find((t) => /不配对|超出模数|OAEP/.test(t.error));
+    return {
+      ok: false,
+      error: mismatch ? mismatch.error : tried[0] && tried[0].error,
+      tried: tried,
+    };
   }
-  function sm4KeyBytesFromString(keyStr) {
-    const key = new Uint8Array(16);
-    const s = String(keyStr || "");
-    for (let i = 0; i < 16; i++) {
-      key[i] = i < s.length ? s.charCodeAt(i) & 0xff : 0;
-    }
-    return key;
+
+  // 解密请求体（信封 encData，AAD 用 REQ）
+  function decryptRequestEnvelope(envelope, session) {
+    const aad = bytesFromUtf8(session.version + "|" + session.timestamp + "|REQ");
+    const plain = aesGcmDecryptBytes(
+      session.key,
+      base64ToBytes(envelope.nonce),
+      aad,
+      base64ToBytes(envelope.encData)
+    );
+    return bytesToUtf8(plain);
   }
-  function sm4ExpandKey(keyBytes) {
-    const MK = new Array(4);
-    for (let i = 0; i < 4; i++) {
-      MK[i] =
-        ((keyBytes[4 * i] << 24) |
-          (keyBytes[4 * i + 1] << 16) |
-          (keyBytes[4 * i + 2] << 8) |
-          keyBytes[4 * i + 3]) >>>
-        0;
-    }
-    const K = new Array(36);
-    K[0] = (MK[0] ^ SM4_FK[0]) >>> 0;
-    K[1] = (MK[1] ^ SM4_FK[1]) >>> 0;
-    K[2] = (MK[2] ^ SM4_FK[2]) >>> 0;
-    K[3] = (MK[3] ^ SM4_FK[3]) >>> 0;
-    const rk = new Array(32);
-    for (let i = 0; i < 32; i++) {
-      K[i + 4] = (K[i] ^ sm4LPrime(sm4Tau(K[i + 1] ^ K[i + 2] ^ K[i + 3] ^ SM4_CK[i]))) >>> 0;
-      rk[i] = K[i + 4];
-    }
-    return rk;
+
+  // 解密响应内层（AAD 用请求 timestamp + RES）
+  function decryptResponseInner(inner, session) {
+    const aad = bytesFromUtf8(session.version + "|" + session.timestamp + "|RES");
+    const plain = aesGcmDecryptBytes(
+      session.key,
+      base64ToBytes(inner.nonce),
+      aad,
+      base64ToBytes(inner.encData)
+    );
+    return bytesToUtf8(plain);
   }
-  function sm4OneBlock(input, rk, encrypt) {
-    const X = new Array(36);
-    for (let i = 0; i < 4; i++) {
-      X[i] =
-        ((input[4 * i] << 24) |
-          (input[4 * i + 1] << 16) |
-          (input[4 * i + 2] << 8) |
-          input[4 * i + 3]) >>>
-        0;
-    }
-    for (let i = 0; i < 32; i++) {
-      const rki = encrypt ? rk[i] : rk[31 - i];
-      X[i + 4] = (X[i] ^ sm4L(sm4Tau(X[i + 1] ^ X[i + 2] ^ X[i + 3] ^ rki))) >>> 0;
-    }
-    const out = new Uint8Array(16);
-    for (let i = 0; i < 4; i++) {
-      const v = X[35 - i];
-      out[4 * i] = (v >>> 24) & 0xff;
-      out[4 * i + 1] = (v >>> 16) & 0xff;
-      out[4 * i + 2] = (v >>> 8) & 0xff;
-      out[4 * i + 3] = v & 0xff;
-    }
-    return out;
-  }
-  function sm4Pkcs7Pad(data) {
-    const pad = 16 - (data.length % 16);
-    const out = new Uint8Array(data.length + pad);
-    out.set(data);
-    for (let i = data.length; i < out.length; i++) out[i] = pad;
-    return out;
-  }
-  function sm4Pkcs7Unpad(data) {
-    if (!data.length || data.length % 16 !== 0) {
-      throw new Error("SM4 解密数据长度非法");
-    }
-    const pad = data[data.length - 1];
-    if (pad < 1 || pad > 16) throw new Error("SM4 PKCS7 填充非法");
-    for (let i = data.length - pad; i < data.length; i++) {
-      if (data[i] !== pad) throw new Error("SM4 PKCS7 填充校验失败");
-    }
-    return data.subarray(0, data.length - pad);
-  }
-  function utf8ToBytes(str) {
+
+  // ---- 字节 / 文本 / Base64 工具 ----
+  function bytesFromUtf8(str) {
     return new TextEncoder().encode(String(str));
   }
+
   function bytesToUtf8(bytes) {
     return new TextDecoder().decode(bytes);
   }
-  function bytesToBase64(bytes) {
-    let bin = "";
-    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-    return btoa(bin);
-  }
+
   function base64ToBytes(b64) {
-    const bin = atob(b64);
+    const clean = String(b64 || "").replace(/\s+/g, "");
+    if (!clean) throw new Error("Base64 内容为空");
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(clean)) {
+      throw new Error("不是合法的标准 Base64（可能含换行或使用了 URL-safe 字母表）");
+    }
+    const bin = atob(clean);
     const out = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
     return out;
   }
+
+  function bytesToBase64(bytes) {
+    let bin = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(bin);
+  }
+
   function hexToBytes(hex) {
     const clean = String(hex || "").replace(/\s+/g, "");
     if (clean.length % 2 !== 0) throw new Error("十六进制长度必须为偶数");
     const out = new Uint8Array(clean.length / 2);
-    for (let i = 0; i < out.length; i++) {
-      out[i] = parseInt(clean.substr(i * 2, 2), 16);
-    }
+    for (let i = 0; i < out.length; i++) out[i] = parseInt(clean.substr(i * 2, 2), 16);
     return out;
   }
+
   function bytesToHex(bytes) {
     let s = "";
     for (let i = 0; i < bytes.length; i++) {
-      s += ("0" + (bytes[i] & 0xff).toString(16)).slice(-2);
+      s += (bytes[i] & 0xff).toString(16).padStart(2, "0");
     }
     return s;
   }
-  function sm4EcbCrypt(keyStr, dataBytes, encrypt) {
-    const rk = sm4ExpandKey(sm4KeyBytesFromString(keyStr));
-    const out = new Uint8Array(dataBytes.length);
-    for (let off = 0; off < dataBytes.length; off += 16) {
-      const block = dataBytes.subarray(off, off + 16);
-      out.set(sm4OneBlock(block, rk, encrypt), off);
-    }
-    return out;
-  }
-  function sm4EncryptToBase64(keyStr, plainText) {
-    const padded = sm4Pkcs7Pad(utf8ToBytes(plainText));
-    return bytesToBase64(sm4EcbCrypt(keyStr, padded, true));
-  }
-  function sm4DecryptFromBase64(keyStr, cipherBase64) {
-    const raw = base64ToBytes(cipherBase64);
-    if (raw.length % 16 !== 0) throw new Error("SM4 密文长度非法");
-    return bytesToUtf8(sm4Pkcs7Unpad(sm4EcbCrypt(keyStr, raw, false)));
-  }
 
-  // ========== HseEncAndDecUtil（浏览器移植，decryptResponseMsg） ==========
-  const HseEncAndDecUtil = {
-    CHNL_ID: "",
-    SM4_KEY: "",
-    PRV_KEY: "",
-    PUB_KEY: "",
-    PLAF_PUB_KEY: "",
-    version: "1.0.0",
-    encType: "SM4",
-    signType: "SM2",
-    appId: "",
-    prvkey: "",
-    sm4key: "",
-    pubKey: "",
-    plafPrvkey: "",
-    plafPubKey: "",
+  // ========== config.js ==========
+  // ========== 解密配置（四个密钥手动配置，不写死代码） ==========
+  // 生产 / 测试两套密钥：按请求 URL 自动选择用哪一套
+  const DECRYPT_CONFIG_STORAGE_KEY = "apiMonitorCryptoConfig2";
 
-    extractEvenPositions(str) {
-      if (!str) return "";
-      let result = "";
-      for (let i = 1; i < str.length; i += 2) {
-        result += str[i];
-      }
-      return result;
-    },
-
-    sm4Decrypt(chnlId, sm4key, data) {
-      const chnlIdPrefix = this.extractEvenPositions(chnlId);
-      if (!chnlIdPrefix || chnlIdPrefix.length < 1) {
-        throw new Error("渠道 ID 派生密钥为空，请检查 CHNL_ID 配置");
-      }
-      // 1) 用渠道偶数位作 key，加密 sm4key → base64
-      const appSecretEncData = sm4EncryptToBase64(chnlIdPrefix, sm4key);
-      // 2) base64→hex 大写，取前 16 字符作最终密钥
-      const decodedEncData = base64ToBytes(appSecretEncData);
-      const hexString = bytesToHex(decodedEncData).toUpperCase();
-      const finalKey = hexString.substring(0, 16);
-      // 3) encData(hex) → base64，再用 finalKey 解密
-      const encryptedBytes = hexToBytes(data);
-      const encryptedBase64 = bytesToBase64(encryptedBytes);
-      return sm4DecryptFromBase64(finalKey, encryptedBase64);
-    },
-
-    decryptResponseMsg(responseMsg) {
-      if (!responseMsg || typeof responseMsg !== "object") {
-        throw new Error("密文对象无效");
-      }
-      const encData = responseMsg.encData;
-      const type = responseMsg.type;
-      const code = responseMsg.code;
-      const message = responseMsg.message;
-      if (!encData || typeof encData !== "string") {
-        throw new Error("缺少 encData 字段");
-      }
-      if (!this.CHNL_ID || !this.SM4_KEY) {
-        throw new Error("请先在菜单中配置 CHNL_ID 与 SM4_KEY");
-      }
-      // 签名验证：当前与工具类一致，SM2 跳过；无专业库时不阻断解密
-      const decryptedJson = this.sm4Decrypt(this.CHNL_ID, this.SM4_KEY, encData);
-      let data;
-      try {
-        data = JSON.parse(decryptedJson);
-      } catch (e) {
-        // 明文非 JSON 时原样返回字符串
-        data = decryptedJson;
-      }
-      return { code: code, message: message, type: type, data: data };
-    },
-  };
-
-  const DECRYPT_CONFIG_STORAGE_KEY = "apiMonitorDecryptConfig";
   const DEFAULT_DECRYPT_CONFIG = {
-    chnlId: "",
-    sm4Key: "",
-    prvKey: "",
-    pubKey: "",
-    plafPubKey: "",
-    version: "1.0.0",
-    encType: "SM4",
-    signType: "SM2",
-    appId: "",
+    // 测试环境（24.x.x.x 网段）
+    testPrivateKey: "",
+    testPublicKey: "",
+    // 生产环境（ybj.shanxi.gov.cn）
+    prodPrivateKey: "",
+    prodPublicKey: "",
+    // 是否自动解密请求/响应体
+    autoDecrypt: true,
   };
 
   function getDecryptConfig() {
@@ -330,182 +750,156 @@
     return next;
   }
 
+  // 已解析密钥缓存：env -> { privPem, priv, pubPem, pubDer, privError, pubError }
+  const cryptoState = {
+    envs: {
+      test: { privPem: "", priv: null, pubPem: "", pubDer: null, privError: "", pubError: "" },
+      prod: { privPem: "", priv: null, pubPem: "", pubDer: null, privError: "", pubError: "" },
+    },
+  };
+
+  function getEnvState(env) {
+    return cryptoState.envs[env === "prod" ? "prod" : "test"];
+  }
+
+  // 解析公钥 PEM → SPKI DER（用于配对校验）
+  function parsePublicKeyPem(pemText) {
+    const pem = String(pemText || "").trim();
+    if (/BEGIN RSA PUBLIC KEY/.test(pem)) {
+      throw new Error("请使用 X.509 公钥（BEGIN PUBLIC KEY），不是 PKCS#1 的 RSA PUBLIC KEY");
+    }
+    if (!/BEGIN PUBLIC KEY/.test(pem)) {
+      throw new Error("公钥格式不正确，应为 PEM（BEGIN PUBLIC KEY）");
+    }
+    const body = pem
+      .replace(/-----BEGIN [^-]+-----/g, "")
+      .replace(/-----END [^-]+-----/g, "")
+      .replace(/\s+/g, "");
+    const der = base64ToBytes(body);
+    const root = derReadNode(der, 0);
+    if (root.tag !== 0x30) throw new Error("公钥 DER 结构异常");
+    const kids = derChildren(der, root);
+    // SubjectPublicKeyInfo ::= SEQUENCE { algorithm, subjectPublicKey BIT STRING }
+    if (kids.length < 2) throw new Error("公钥 DER 结构异常");
+    return { der: der, bits: (der.length - 38) * 8 };
+  }
+
+  // 由私钥模数推导指纹，与公钥指纹比对（判断是否配对）
+  function getPrivateKeyFingerprint(privKey) {
+    // 模数 n 就是公钥 (n, e=65537) 的核心，用 n 的 SHA-256 作为指纹
+    return bytesToHex(sha256Bytes(bigIntToFixedBytes(privKey.n, privKey.k)));
+  }
+
+  function getPublicKeyFingerprint(pubParsed) {
+    return bytesToHex(sha256Bytes(pubParsed.der));
+  }
+
+  // 应用配置：解析两套私钥/公钥并缓存
   function applyDecryptConfig(cfg) {
     const c = cfg || getDecryptConfig();
-    HseEncAndDecUtil.CHNL_ID = c.chnlId || "";
-    HseEncAndDecUtil.SM4_KEY = c.sm4Key || "";
-    HseEncAndDecUtil.PRV_KEY = c.prvKey || "";
-    HseEncAndDecUtil.PUB_KEY = c.pubKey || "";
-    HseEncAndDecUtil.PLAF_PUB_KEY = c.plafPubKey || "";
-    HseEncAndDecUtil.version = c.version || "1.0.0";
-    HseEncAndDecUtil.encType = c.encType || "SM4";
-    HseEncAndDecUtil.signType = c.signType || "SM2";
-    HseEncAndDecUtil.appId = c.appId || "";
-    HseEncAndDecUtil.prvkey = c.prvKey || "";
-    HseEncAndDecUtil.sm4key = c.sm4Key || "";
-    HseEncAndDecUtil.pubKey = c.pubKey || "";
-    HseEncAndDecUtil.plafPubKey = c.plafPubKey || "";
+    [
+      { env: "test", priv: c.testPrivateKey, pub: c.testPublicKey },
+      { env: "prod", priv: c.prodPrivateKey, pub: c.prodPublicKey },
+    ].forEach((item) => {
+      const st = getEnvState(item.env);
+      const privPem = String(item.priv || "").trim();
+      const pubPem = String(item.pub || "").trim();
+
+      if (privPem !== st.privPem) {
+        st.privPem = privPem;
+        st.priv = null;
+        st.privError = "";
+        if (privPem) {
+          try {
+            st.priv = parseRsaPrivateKey(privPem);
+          } catch (e) {
+            st.privError = e && e.message ? e.message : String(e);
+            console.warn("[API监控] " + item.env + " 私钥解析失败：", st.privError);
+          }
+        }
+      }
+
+      if (pubPem !== st.pubPem) {
+        st.pubPem = pubPem;
+        st.pubDer = null;
+        st.pubError = "";
+        if (pubPem) {
+          try {
+            st.pubDer = parsePublicKeyPem(pubPem);
+          } catch (e) {
+            st.pubError = e && e.message ? e.message : String(e);
+            console.warn("[API监控] " + item.env + " 公钥解析失败：", st.pubError);
+          }
+        }
+      }
+    });
   }
 
-  function openSettingsDialog() {
-    const existing = document.getElementById("api-monitor-settings-overlay");
-    if (existing) existing.remove();
-
-    const cfg = getDecryptConfig();
-    const keywords = getMonitorKeywords();
-    const overlay = document.createElement("div");
-    overlay.id = "api-monitor-settings-overlay";
-    overlay.style.cssText =
-      "position:fixed;inset:0;z-index:2147483646;background:rgba(0,0,0,0.45);display:flex;align-items:center;justify-content:center;font-family:Arial,sans-serif;";
-
-    const panel = document.createElement("div");
-    panel.style.cssText =
-      "width:min(460px,92vw);background:#fff;border-radius:10px;box-shadow:0 8px 32px rgba(0,0,0,0.25);padding:18px 20px;";
-
-    const title = document.createElement("h3");
-    title.textContent = "设置";
-    title.style.cssText = "margin:0 0 14px;font-size:16px;color:#222;";
-    panel.appendChild(title);
-
-    const fieldStyle =
-      "width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #d0d5dd;border-radius:6px;font-size:13px;font-family:ui-monospace,Consolas,monospace;outline:none;";
-    const labelStyle =
-      "display:block;font-size:12px;font-weight:600;color:#333;margin-bottom:5px;";
-    const sectionTitleStyle =
-      "margin:0 0 8px;font-size:13px;font-weight:600;color:#1565c0;padding-bottom:6px;border-bottom:1px solid #eef2f7;";
-    const hintStyle = "color:#666;font-size:12px;margin:0 0 10px;line-height:1.5;";
-
-    function bindFocus(el) {
-      el.addEventListener("focus", () => {
-        el.style.borderColor = "#2196F3";
-        el.style.boxShadow = "0 0 0 3px rgba(33,150,243,0.15)";
-      });
-      el.addEventListener("blur", () => {
-        el.style.borderColor = "#d0d5dd";
-        el.style.boxShadow = "none";
-      });
+  // 按 URL 推测「应该优先用哪一组」，仅作为尝试顺序的提示，不作为唯一依据。
+  // 现实中测试站也可能部署生产密钥，因此解密失败会自动回退到另一组。
+  function guessEnvByUrl(url) {
+    let host = "";
+    try {
+      host = new URL(String(url), window.location.href).hostname.toLowerCase();
+    } catch (e) {
+      host = "";
     }
-
-    // —— 监控 URL 关键字 ——
-    const kwSection = document.createElement("div");
-    kwSection.style.cssText = "margin-bottom:16px;";
-    const kwTitle = document.createElement("div");
-    kwTitle.textContent = "监控 URL 关键字";
-    kwTitle.style.cssText = sectionTitleStyle;
-    kwSection.appendChild(kwTitle);
-    const kwHint = document.createElement("div");
-    kwHint.textContent = "多个关键字用英文逗号分隔，URL 包含任一关键字时才会被监控。";
-    kwHint.style.cssText = hintStyle;
-    kwSection.appendChild(kwHint);
-    const kwLab = document.createElement("label");
-    kwLab.textContent = "关键字";
-    kwLab.style.cssText = labelStyle;
-    const keywordsInput = document.createElement("input");
-    keywordsInput.type = "text";
-    keywordsInput.placeholder = "例如：has-pss-cw-local, hsa-pss-pw";
-    keywordsInput.value = keywords.join(", ");
-    keywordsInput.spellcheck = false;
-    keywordsInput.autocomplete = "off";
-    keywordsInput.style.cssText = fieldStyle;
-    bindFocus(keywordsInput);
-    kwSection.appendChild(kwLab);
-    kwSection.appendChild(keywordsInput);
-    panel.appendChild(kwSection);
-
-    // —— 解密参数 ——
-    const decSection = document.createElement("div");
-    decSection.style.cssText = "margin-bottom:4px;";
-    const decTitle = document.createElement("div");
-    decTitle.textContent = "解密参数";
-    decTitle.style.cssText = sectionTitleStyle;
-    decSection.appendChild(decTitle);
-    const decHint = document.createElement("div");
-    decHint.textContent = "用于解密请求/响应体中的 encData，参数保存在本地。";
-    decHint.style.cssText = hintStyle;
-    decSection.appendChild(decHint);
-
-    const fields = [
-      { key: "chnlId", label: "CHNL_ID", placeholder: "渠道 ID" },
-      { key: "sm4Key", label: "SM4_KEY", placeholder: "SM4 密钥" },
-    ];
-    const inputs = {};
-    fields.forEach((f) => {
-      const row = document.createElement("div");
-      row.style.cssText = "margin-bottom:12px;";
-      const lab = document.createElement("label");
-      lab.textContent = f.label;
-      lab.style.cssText = labelStyle;
-      const input = document.createElement("input");
-      input.type = "text";
-      input.placeholder = f.placeholder || "";
-      input.value = cfg[f.key] != null ? String(cfg[f.key]) : "";
-      input.spellcheck = false;
-      input.autocomplete = "off";
-      input.style.cssText = fieldStyle;
-      bindFocus(input);
-      row.appendChild(lab);
-      row.appendChild(input);
-      decSection.appendChild(row);
-      inputs[f.key] = input;
-    });
-    panel.appendChild(decSection);
-
-    const actions = document.createElement("div");
-    actions.style.cssText = "display:flex;justify-content:flex-end;gap:8px;margin-top:16px;";
-
-    const cancelBtn = document.createElement("button");
-    cancelBtn.type = "button";
-    cancelBtn.textContent = "取消";
-    cancelBtn.style.cssText =
-      "padding:7px 16px;border:1px solid #d0d5dd;border-radius:6px;background:#f7f8fa;cursor:pointer;font-size:13px;";
-    cancelBtn.onclick = () => overlay.remove();
-
-    const saveBtn = document.createElement("button");
-    saveBtn.type = "button";
-    saveBtn.textContent = "保存";
-    saveBtn.style.cssText =
-      "padding:7px 16px;border:none;border-radius:6px;background:#2196F3;color:#fff;cursor:pointer;font-size:13px;";
-    saveBtn.onclick = () => {
-      const newKeywords = keywordsInput.value
-        .split(",")
-        .map((k) => k.trim())
-        .filter((k) => k.length > 0);
-      if (newKeywords.length === 0) {
-        alert("请至少输入一个监控 URL 关键字");
-        keywordsInput.focus();
-        return;
-      }
-
-      const chnlId = inputs.chnlId.value.trim();
-      const sm4Key = inputs.sm4Key.value.trim();
-      // 解密参数允许留空（未启用解密时）；若填了一个必须两个都填
-      if ((chnlId && !sm4Key) || (!chnlId && sm4Key)) {
-        alert("CHNL_ID 与 SM4_KEY 需同时填写，或同时留空");
-        return;
-      }
-
-      GM_setValue("apiMonitorKeywords", newKeywords.join(","));
-      monitorKeywords = newKeywords;
-
-      const next = Object.assign({}, getDecryptConfig(), {
-        chnlId: chnlId,
-        sm4Key: sm4Key,
-      });
-      saveDecryptConfig(next);
-
-      overlay.remove();
-      alert("设置已保存");
-    };
-
-    actions.appendChild(cancelBtn);
-    actions.appendChild(saveBtn);
-    panel.appendChild(actions);
-    overlay.appendChild(panel);
-    overlay.addEventListener("click", (e) => {
-      if (e.target === overlay) overlay.remove();
-    });
-    document.documentElement.appendChild(overlay);
+    if (!host) host = String(window.location.hostname || "").toLowerCase();
+    if (host.indexOf("ybj.shanxi.gov.cn") !== -1) return "prod";
+    if (/^24\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return "test";
+    return "test";
   }
+
+  // 已配置且解析成功的私钥列表（按猜测环境优先排序）
+  // 返回 [{ env, label, key }]
+  function listAvailableSigners(preferredEnv) {
+    const cfg = getDecryptConfig();
+    if (!cfg.autoDecrypt) return [];
+    if (!cryptoState.envs.test.priv && !cryptoState.envs.prod.priv) {
+      if (cfg.testPrivateKey || cfg.prodPrivateKey) applyDecryptConfig(cfg);
+    }
+    const order = preferredEnv === "prod" ? ["prod", "test"] : ["test", "prod"];
+    const out = [];
+    order.forEach((env) => {
+      const st = cryptoState.envs[env];
+      if (st && st.priv) {
+        out.push({ env: env, label: env === "prod" ? "生产密钥" : "测试密钥", key: st.priv });
+      }
+    });
+    return out;
+  }
+
+  // 是否至少有一把可用私钥
+  function canDecryptForUrl(url) {
+    return listAvailableSigners(guessEnvByUrl(url)).length > 0;
+  }
+
+  // 兼容旧调用
+  function canDecrypt() {
+    return canDecryptForUrl(window.location.href);
+  }
+
+  // 当前页面「优先」使用哪组（仅用于展示与尝试顺序）
+  function currentCryptoEnv() {
+    return guessEnvByUrl(window.location.href);
+  }
+
+  // 已配置私钥的诊断信息（用于错误提示）
+  function describeSigners(preferredEnv) {
+    const cfg = getDecryptConfig();
+    const parts = [];
+    ["test", "prod"].forEach((env) => {
+      const st = cryptoState.envs[env];
+      const label = env === "prod" ? "生产" : "测试";
+      const hasPem = !!(env === "prod" ? cfg.prodPrivateKey : cfg.testPrivateKey);
+      if (!hasPem) parts.push(label + "：未配置");
+      else if (st.privError) parts.push(label + "：格式错误");
+      else if (st.priv) parts.push(label + "：" + st.priv.bits + " bit 可用");
+      else parts.push(label + "：未知");
+    });
+    return parts.join("，");
+  }
+
 
   function parseBodyObject(body) {
     if (body == null) return null;
@@ -520,58 +914,258 @@
     return null;
   }
 
-  /**
-   * 从请求/响应体提取含 encData 的解密载荷。
-   * - 请求体常见：顶层 { encData, signData, ... }
-   * - 响应体常见：{ code, message, type, data: { encData, signData, ... } }
-   * 返回 { payload, envelope }：
-   *   payload  — 传给 decryptResponseMsg 的对象（必须含 encData）
-   *   envelope — 外层包装（若有），解密后用于拼回完整结构展示
-   */
-  function extractEncPayload(body) {
-    const obj = parseBodyObject(body);
-    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
+  // ========== crypto-view.js ==========
+  // ========== 加密字段识别与信封解密 ==========
+  // encData / encKey 属于密文语义字段：不能当 Base64 文件，且应优先解密展示。
 
-    // 1) 顶层 encData（请求体）
-    if (typeof obj.encData === "string" && obj.encData.length > 0) {
-      return { payload: obj, envelope: null };
+  function isEncFieldName(name) {
+    if (typeof name !== "string" || !name) return false;
+    const lower = name.toLowerCase();
+    return ENC_FIELD_KEYWORDS.some((kw) => lower === kw || lower.endsWith(kw));
+  }
+
+  function isEncFieldPath(path) {
+    if (!path) return false;
+    return String(path)
+      .split(/[.[\]]+/)
+      .filter(Boolean)
+      .some((seg) => isEncFieldName(seg));
+  }
+
+  function isNonEmptyString(value) {
+    return typeof value === "string" && value.length > 0;
+  }
+
+  // 深度优先查找含 encData 的内层对象（支持任意层级与数组）
+  function findEncNode(value, path, depth) {
+    path = path || "";
+    depth = depth || 0;
+    if (depth > 12 || value == null || typeof value !== "object") return null;
+    if (!Array.isArray(value) && isNonEmptyString(value.encData)) {
+      return { payload: value, parent: null, path: path || "encData" };
     }
-
-    // 2) res.data.encData（响应体）
-    if (
-      obj.data &&
-      typeof obj.data === "object" &&
-      !Array.isArray(obj.data) &&
-      typeof obj.data.encData === "string" &&
-      obj.data.encData.length > 0
-    ) {
-      return { payload: obj.data, envelope: obj };
+    const keys = Object.keys(value);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      const child = value[key];
+      if (child && typeof child === "object") {
+        const hit = findEncNode(child, path ? path + "." + key : key, depth + 1);
+        if (hit) {
+          hit.parent = value;
+          return hit;
+        }
+      }
     }
-
     return null;
   }
 
-  function hasEncPayload(source) {
-    return !!(source && source.payload && typeof source.payload.encData === "string");
+  // 文本中是否出现 encData / encKey 键名（如 form-urlencoded）
+  function textHasEncKeyword(text) {
+    if (typeof text !== "string" || !text) return false;
+    return /(?:"|')?\benc(?:Data|Key)\b(?:"|')?\s*[:=]/i.test(text);
   }
 
-  function formatDecryptedDisplay(source, decrypted) {
-    // 嵌套响应：保留外层 code/message/type，data 换成解密结果
-    if (source && source.envelope) {
-      const outer = source.envelope;
+  // body 是否含加密字段（对象递归 + 文本关键字兜底）
+  function bodyHasEncFields(body) {
+    if (body == null) return false;
+    if (typeof body === "object") {
+      let found = false;
+      const walk = (value, level) => {
+        if (found || level > 14 || value == null || typeof value !== "object") return;
+        if (Array.isArray(value)) {
+          value.forEach((item) => walk(item, level + 1));
+          return;
+        }
+        Object.keys(value).forEach((key) => {
+          if (isEncFieldName(key) && isNonEmptyString(value[key])) found = true;
+          if (!found) walk(value[key], level + 1);
+        });
+      };
+      walk(body, 0);
+      if (found) return true;
+      return textHasEncKeyword(bodyToText(body));
+    }
+    return textHasEncKeyword(bodyToText(body));
+  }
+
+  /**
+   * 解密「请求体」：请求是完整信封 {version,timestamp,encKey,nonce,encData}
+   * 返回 { ok, plain, plainObject, session, error }
+   */
+  function decryptRequestBody(body, env) {
+    const obj = parseBodyObject(body);
+    if (!obj || !isEnvelopeObject(obj)) {
+      return { ok: false, error: "不是加密信封（缺少 version/timestamp/encKey/nonce/encData）" };
+    }
+    const signers = listAvailableSigners(env || currentCryptoEnv());
+    if (!signers.length) {
       return {
-        code: outer.code,
-        type: outer.type,
-        message: outer.message,
-        data: decrypted,
+        ok: false,
+        error:
+          "没有可用的私钥（" + describeSigners(env || currentCryptoEnv()) + "）",
       };
     }
-    return decrypted;
+    // 多把私钥依次尝试：站点环境与密钥环境不一定一致
+    const picked = createSessionWithAnyKey(obj, signers);
+    if (!picked.ok) {
+      return {
+        ok: false,
+        error:
+          picked.error +
+          "（已尝试 " + picked.tried.map((t) => t.label).join("、") + "）",
+        tried: picked.tried,
+      };
+    }
+    try {
+      const plain = decryptRequestEnvelope(obj, picked.session);
+      return {
+        ok: true,
+        plain: plain,
+        plainObject: tryParseJsonValue(plain),
+        session: picked.session,
+        signer: picked.signer,
+      };
+    } catch (e) {
+      return { ok: false, error: e && e.message ? e.message : String(e) };
+    }
   }
 
-  // 移除不再需要的全局copyToClipboard函数，已移至monitorWindow对象中
+  /**
+   * 手动加密请求体（详情页「加密」功能使用）
+   * 需要私钥（用于反推配对公钥）或直接配置的公钥。
+   * 返回 { ok, envelope, session, error }
+   */
+  function encryptRequestBody(plainObject, env) {
+    const st = getEnvState(env || currentCryptoEnv());
+    if (!st.pubDer) {
+      return {
+        ok: false,
+        error: st.pubError
+          ? "公钥格式错误：" + st.pubError
+          : "该环境未配置公钥，无法加密",
+      };
+    }
+    try {
+      const sessionKey = randomBytesSecure(32);
+      const nonce = randomBytesSecure(12);
+      const timestamp = Date.now();
+      const version = CRYPTO_DEFAULT_VERSION;
+      const plain = JSON.stringify(plainObject);
+      const sealed = aesGcmEncryptBytes(
+        sessionKey,
+        nonce,
+        bytesFromUtf8(version + "|" + timestamp + "|REQ"),
+        bytesFromUtf8(plain)
+      );
+      const encKey = rsaOaepSha256Encrypt(sessionKey, st.pubDer);
+      const envelope = {
+        version: version,
+        timestamp: timestamp,
+        encKey: bytesToBase64(encKey),
+        nonce: bytesToBase64(nonce),
+        encData: bytesToBase64(sealed),
+      };
+      return {
+        ok: true,
+        envelope: envelope,
+        session: { key: sessionKey, version: version, timestamp: timestamp },
+      };
+    } catch (e) {
+      return { ok: false, error: e && e.message ? e.message : String(e) };
+    }
+  }
 
-  // 添加控制台日志（需要在拦截器之前定义）
+  /**
+   * 解密「响应体」：结构为
+   *   { code, type, message, data: { code, type, message, nonce, encData } }
+   * 解密结果「内层整体替换外层」，与前端拦截器行为一致。
+   * 必须传入产生该请求时保存的 session（响应复用请求会话密钥）。
+   * 返回 { ok, plainObject, plain, error }
+   */
+  function decryptResponseBody(body, session) {
+    const obj = parseBodyObject(body);
+    if (!obj || typeof obj !== "object") {
+      return { ok: false, error: "响应体不是 JSON 对象" };
+    }
+    const hit = findEncNode(obj, "", 0);
+    if (!hit) return { ok: false, error: "响应体不含 encData" };
+    if (!session) return { ok: false, error: "缺少该请求的会话密钥（无法解密响应）" };
+    try {
+      const plain = decryptResponseInner(hit.payload, session);
+      const parsed = tryParseJsonValue(plain);
+      return { ok: true, plain: plain, plainObject: parsed == null ? plain : parsed };
+    } catch (e) {
+      return { ok: false, error: e && e.message ? e.message : String(e) };
+    }
+  }
+
+  function decryptPairOnDemand(requestInfo) {
+    const result = {
+      session: null,
+      request: { ok: false },
+      response: { ok: false },
+    };
+    if (!requestInfo) return result;
+
+    const env = guessEnvByUrl(requestInfo.url);
+    result.env = env;
+
+    const reqBody = requestInfo.requestBody;
+    const respBody = requestInfo.responseBody;
+    const reqHasEnc = bodyHasEncFields(reqBody);
+    const respHasEnc = bodyHasEncFields(respBody);
+
+    // 1) 请求体：优先用已保存的明文（历史记录），否则现场解信封
+    if (reqHasEnc) {
+      const r = decryptRequestBody(reqBody, env);
+      if (r.ok) {
+        result.request = {
+          ok: true,
+          plain: r.plainObject != null ? r.plainObject : r.plain,
+        };
+        result.session = r.session;
+        result.signer = r.signer; // 实际生效的密钥组
+      } else {
+        result.request = { ok: false, error: r.error };
+      }
+    }
+
+    // 2) 响应体
+    if (respHasEnc) {
+      if (requestInfo.responseBodyPlain != null) {
+        result.response = { ok: true, plain: requestInfo.responseBodyPlain };
+      } else if (!listAvailableSigners(env).length) {
+        result.response = {
+          ok: false,
+          error: "没有可用的私钥（" + describeSigners(env) + "）",
+        };
+      } else if (!result.session) {
+        // 响应必须复用请求的会话密钥；请求解不开时，响应必然解不开
+        result.response = {
+          ok: false,
+          noSession: true,
+          error:
+            "响应需要用「请求体 encKey 解出的会话密钥」才能解密；" +
+            "当前请求体未能解出会话密钥" +
+            (result.request.error ? "（原因：" + result.request.error + "）" : ""),
+        };
+      } else {
+        const r = decryptResponseBody(respBody, result.session);
+        if (r.ok) {
+          result.response = {
+            ok: true,
+            plain: r.plainObject != null ? r.plainObject : r.plain,
+          };
+        } else {
+          result.response = { ok: false, error: r.error };
+        }
+      }
+    }
+
+    return result;
+  }
+
+  // ========== console.js ==========
   function addConsoleLog(type, ...args) {
     const timestamp = new Date().toLocaleTimeString();
     const content = args
@@ -896,8 +1490,30 @@
 
       const script = document.createElement('script');
       script.textContent = scriptContent;
-      (document.head || document.documentElement).appendChild(script);
-      script.remove(); // 执行后移除标签
+      // document-start 阶段 head/documentElement 可能都还没就绪
+      const mountTarget =
+        document.head ||
+        document.documentElement ||
+        (document.body || null);
+      if (mountTarget) {
+        mountTarget.appendChild(script);
+        script.remove(); // 执行后移除标签
+      } else {
+        // 实在没有挂载点：等 DOM 解析出根节点后再注入
+        document.addEventListener(
+          "DOMContentLoaded",
+          function injectLater() {
+            const target = document.head || document.documentElement;
+            if (target) {
+              const s2 = document.createElement("script");
+              s2.textContent = scriptContent;
+              target.appendChild(s2);
+              s2.remove();
+            }
+          },
+          { once: true }
+        );
+      }
 
       // 监听来自页面上下文的日志事件
       window.addEventListener('api-monitor-console-log', function(e) {
@@ -962,6 +1578,7 @@
     }
   }, true);  // 使用捕获阶段
 
+  // ========== window.js ==========
   // 全局变量用于存储监控窗口
   let monitorWindow = null;
 
@@ -1126,160 +1743,239 @@
       <html>
       <head>
         <title>API请求监控工具</title>
-        <style>
-          *, *::before, *::after { box-sizing: border-box; }
+        <style>          *, *::before, *::after { box-sizing: border-box; }
           html, body {
-            height: 100%;
-            margin: 0;
+          height: 100%;
+          margin: 0;
           }
           body {
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif;
-            font-size: 13px;
-            color: #1f2937;
-            background-color: #f3f4f6;
-            display: flex;
-            flex-direction: column;
-            overflow: hidden;
+          font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif;
+          font-size: 13px;
+          color: #1f2937;
+          background-color: #f3f4f6;
+          display: flex;
+          flex-direction: column;
+          overflow: hidden;
           }
           .app-header {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            gap: 12px;
-            padding: 10px 14px;
-            background: #fff;
-            border-bottom: 1px solid #e5e7eb;
-            flex-shrink: 0;
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+          gap: 12px;
+          padding: 10px 14px;
+          background: #fff;
+          border-bottom: 1px solid #e5e7eb;
+          flex-shrink: 0;
+          }
+          .app-title {
+          display: flex;
+          align-items: center;
+          gap: 9px;
+          min-width: 0;
+          }
+          .app-title .logo {
+          width: 26px;
+          height: 26px;
+          border-radius: 8px;
+          background: linear-gradient(135deg, #2196F3, #1565c0);
+          color: #fff;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          font-size: 14px;
+          flex-shrink: 0;
           }
           .app-header h2 {
-            margin: 0;
-            font-size: 16px;
-            font-weight: 600;
-            color: #111827;
-            letter-spacing: 0.2px;
+          margin: 0;
+          font-size: 15px;
+          font-weight: 600;
+          color: #111827;
+          letter-spacing: 0.2px;
+          white-space: nowrap;
+          }
+          .app-header .req-counter {
+          font-size: 11.5px;
+          color: #6b7280;
+          padding: 2px 8px;
+          border-radius: 999px;
+          background: #f3f6fa;
+          border: 1px solid #e8eef5;
+          font-variant-numeric: tabular-nums;
           }
           .controls {
-            display: flex;
-            gap: 8px;
-            align-items: center;
+          display: flex;
+          gap: 8px;
+          align-items: center;
           }
           .tabs {
-            display: flex;
-            gap: 2px;
-            padding: 0 10px;
-            background: #fff;
-            border-bottom: 1px solid #e5e7eb;
-            flex-shrink: 0;
+          display: flex;
+          gap: 2px;
+          padding: 0 10px;
+          background: #fff;
+          border-bottom: 1px solid #e5e7eb;
+          flex-shrink: 0;
+          overflow-x: auto;
           }
           .tab {
-            padding: 10px 14px;
-            cursor: pointer;
-            color: #6b7280;
-            border-bottom: 2px solid transparent;
-            user-select: none;
-            font-size: 13px;
-            transition: color 0.15s, border-color 0.15s, background 0.15s;
+          padding: 10px 14px;
+          cursor: pointer;
+          color: #6b7280;
+          border-bottom: 2px solid transparent;
+          user-select: none;
+          font-size: 13px;
+          transition: color 0.15s, border-color 0.15s, background 0.15s;
           }
           .tab:hover {
-            color: #111827;
-            background: #f9fafb;
+          color: #111827;
+          background: #f9fafb;
           }
           .tab.active {
-            color: #1565c0;
-            border-bottom-color: #2196F3;
-            font-weight: 600;
-            background: #f0f7ff;
+          color: #1565c0;
+          border-bottom-color: #2196F3;
+          font-weight: 600;
+          background: #f0f7ff;
           }
           .main-content {
-            flex: 1;
-            min-height: 0;
-            display: flex;
-            flex-direction: column;
-            padding: 10px;
-            gap: 0;
+          flex: 1;
+          min-height: 0;
+          display: flex;
+          flex-direction: column;
+          padding: 10px;
+          gap: 0;
           }
           button {
-            padding: 6px 12px;
-            border: none;
-            border-radius: 6px;
-            cursor: pointer;
-            font-size: 12px;
-            line-height: 1.2;
+          padding: 6px 12px;
+          border: none;
+          border-radius: 6px;
+          cursor: pointer;
+          font-size: 12px;
+          line-height: 1.2;
           }
           button:hover { filter: brightness(0.97); }
           .btn-clear { background-color: #ff9800; color: #fff; }
           .btn-close { background-color: #f44336; color: #fff; }
           .btn-primary { background-color: #2196F3; color: #fff; }
           .copy-btn {
-            padding: 2px 8px;
-            font-size: 12px;
-            background-color: transparent;
-            color: #666;
-            border: 1px solid #ddd;
-            border-radius: 4px;
-            cursor: pointer;
-            width: 30px;
-            height: 25px;
-            display: inline-flex;
-            align-items: center;
-            justify-content: center;
+          padding: 2px 8px;
+          font-size: 12px;
+          background-color: transparent;
+          color: #666;
+          border: 1px solid #ddd;
+          border-radius: 4px;
+          cursor: pointer;
+          width: 30px;
+          height: 25px;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
           }
           .copy-btn:hover {
-            background-color: #f5f5f5;
-            color: #333;
-            border-color: #bbb;
+          background-color: #f5f5f5;
+          color: #333;
+          border-color: #bbb;
           }
           #api-panel {
-            display: flex;
-            flex: 1;
-            min-height: 0;
-            width: 100%;
-            background: #fff;
-            border: 1px solid #e5e7eb;
-            border-radius: 8px;
-            overflow: hidden;
+          display: flex;
+          flex: 1;
+          min-height: 0;
+          width: 100%;
+          background: #fff;
+          border: 1px solid #e5e7eb;
+          border-radius: 8px;
+          overflow: hidden;
           }
           #api-request-list {
-            width: 100%;
-            height: 100%;
-            overflow-y: auto;
-            background: #fff;
+          width: 100%;
+          height: 100%;
+          overflow-y: auto;
+          background: #fff;
           }
           .api-request-item {
-            padding: 10px 14px;
-            border-bottom: 1px solid #f0f0f0;
-            cursor: pointer;
-            display: flex;
-            align-items: center;
-            gap: 6px;
-            transition: background-color 0.12s;
-            min-width: 0;
+          padding: 9px 14px;
+          border-bottom: 1px solid #f1f4f8;
+          cursor: pointer;
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          transition: background-color 0.12s, box-shadow 0.12s;
+          min-width: 0;
           }
           .api-request-item .time-column {
-            color: #6b7280;
-            font-size: 12px;
-            font-variant-numeric: tabular-nums;
-            flex-shrink: 0;
-            width: 148px;
+          color: #7b8794;
+          font-size: 12px;
+          font-variant-numeric: tabular-nums;
+          flex-shrink: 0;
+          width: 136px;
           }
           .api-request-item:hover {
-            background-color: #f3f4f6;
+          background-color: #f6f8fb;
           }
           .api-request-item.is-selected {
-            background-color: #e3f2fd !important;
-            box-shadow: inset 3px 0 0 #2196F3;
+          background-color: #eaf2ff !important;
+          box-shadow: inset 3px 0 0 #2196F3;
           }
+          .api-request-item.tone-ok { box-shadow: inset 3px 0 0 #a5d6a7; }
+          .api-request-item.tone-ok.is-selected { box-shadow: inset 3px 0 0 #2196F3; }
+          .api-request-item.tone-warn { box-shadow: inset 3px 0 0 #ffd28a; }
+          .api-request-item.tone-err { box-shadow: inset 3px 0 0 #ef9a9a; }
+          .status-dot {
+          flex: 0 0 8px;
+          width: 8px;
+          height: 8px;
+          border-radius: 50%;
+          background: #cbd5e1;
+          }
+          .status-dot.ok { background: #22c55e; }
+          .status-dot.warn { background: #f59e0b; }
+          .status-dot.err { background: #ef4444; }
+          .status-dot.pending {
+          background: #94a3b8;
+          animation: api-dot-pulse 1.2s infinite ease-in-out;
+          }
+          @keyframes api-dot-pulse {
+          0%, 100% { opacity: 0.35; }
+          50% { opacity: 1; }
+          }
+          .request-tail {
+          display: inline-flex;
+          align-items: center;
+          gap: 8px;
+          flex-shrink: 0;
+          }
+          .request-tail .duration-text.mid { color: #b45309; }
+          .request-tail .duration-text.slow { color: #b91c1c; font-weight: 600; }
+          .enc-tag {
+          flex-shrink: 0;
+          font-size: 10.5px;
+          line-height: 1;
+          opacity: 0.85;
+          filter: grayscale(0.6);
+          }
+          .enc-tag.decrypted { filter: none; opacity: 1; }
+          .api-empty-state {
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          justify-content: center;
+          gap: 8px;
+          padding: 64px 24px;
+          text-align: center;
+          color: #94a3b8;
+          }
+          .api-empty-state .icon { font-size: 34px; opacity: 0.75; }
+          .api-empty-state .title { font-size: 14px; color: #4b5563; font-weight: 600; }
+          .api-empty-state .desc { font-size: 12px; line-height: 1.6; max-width: 460px; }
           .method-badge {
-            display: inline-block;
-            min-width: 42px;
-            text-align: center;
-            padding: 1px 6px;
-            border-radius: 4px;
-            font-size: 11px;
-            font-weight: 700;
-            color: #fff;
-            background: #607d8b;
-            flex-shrink: 0;
+          display: inline-block;
+          min-width: 42px;
+          text-align: center;
+          padding: 1px 6px;
+          border-radius: 4px;
+          font-size: 11px;
+          font-weight: 700;
+          color: #fff;
+          background: #607d8b;
+          flex-shrink: 0;
           }
           .method-badge.get { background: #2e7d32; }
           .method-badge.post { background: #1565c0; }
@@ -1287,249 +1983,792 @@
           .method-badge.delete { background: #c62828; }
           .method-badge.patch { background: #6a1b9a; }
           .status-text {
-            color: #4b5563;
-            font-size: 12px;
-            white-space: nowrap;
-            flex-shrink: 0;
+          color: #4b5563;
+          font-size: 12px;
+          white-space: nowrap;
+          flex-shrink: 0;
+          font-variant-numeric: tabular-nums;
+          min-width: 34px;
+          text-align: right;
           }
+          .status-text.ok { color: #15803d; font-weight: 600; }
+          .status-text.warn { color: #b45309; font-weight: 600; }
+          .status-text.err { color: #b91c1c; font-weight: 600; }
           .url-text {
-            flex: 1;
-            min-width: 0;
-            overflow: hidden;
-            text-overflow: ellipsis;
-            white-space: nowrap;
-            font-family: ui-monospace, Consolas, monospace;
-            font-size: 12px;
-            color: #111827;
+          flex: 1;
+          min-width: 0;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+          font-family: ui-monospace, Consolas, monospace;
+          font-size: 12px;
+          color: #111827;
           }
           .duration-text {
-            color: #6b7280;
-            font-size: 12px;
-            font-variant-numeric: tabular-nums;
-            flex-shrink: 0;
-            white-space: nowrap;
+          color: #6b7280;
+          font-size: 12px;
+          font-variant-numeric: tabular-nums;
+          flex-shrink: 0;
+          white-space: nowrap;
           }
           /* 遮罩仅轻微变暗，且不拦截列表点击，便于直接切换请求 */
           #api-detail-mask {
-            position: fixed;
-            inset: 0;
-            background: rgba(15, 23, 42, 0.08);
-            z-index: 2000;
-            opacity: 0;
-            pointer-events: none;
-            transition: opacity 0.22s ease;
+          position: fixed;
+          inset: 0;
+          background: rgba(15, 23, 42, 0.08);
+          z-index: 2000;
+          opacity: 0;
+          pointer-events: none;
+          transition: opacity 0.22s ease;
           }
           #api-detail-mask.open {
-            opacity: 1;
-            pointer-events: none;
+          opacity: 1;
+          pointer-events: none;
           }
           #api-detail-panel {
-            position: fixed;
-            top: 0;
-            right: 0;
-            width: min(640px, 92vw);
-            height: 100%;
-            overflow-y: auto;
-            padding: 12px 14px 24px;
-            background: #fff;
-            z-index: 2001;
-            box-shadow: -8px 0 28px rgba(15, 23, 42, 0.18);
-            transform: translateX(100%);
-            transition: transform 0.24s ease;
-            will-change: transform;
+          position: fixed;
+          top: 0;
+          right: 0;
+          width: min(900px, 96vw);
+          height: 100%;
+          overflow-y: auto;
+          padding: 0 0 32px;
+          background: #f8fafc;
+          z-index: 2001;
+          box-shadow: -8px 0 28px rgba(15, 23, 42, 0.18);
+          transform: translateX(100%);
+          transition: transform 0.24s ease;
+          will-change: transform;
           }
           #api-detail-panel.open {
-            transform: translateX(0);
+          transform: translateX(0);
           }
           #api-detail-panel .detail-toolbar {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            margin-bottom: 10px;
-            position: sticky;
-            top: -12px;
-            background: #fff;
-            padding: 4px 0 8px;
-            z-index: 2;
-            border-bottom: 1px solid #f0f0f0;
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+          gap: 10px;
+          position: sticky;
+          top: 0;
+          margin: 0;
+          padding: 12px 16px;
+          background: rgba(255, 255, 255, 0.97);
+          backdrop-filter: blur(6px);
+          z-index: 5;
+          border-bottom: 1px solid #e8eef5;
           }
           #api-detail-panel .detail-toolbar-title {
-            font-size: 14px;
-            font-weight: 600;
-            color: #111827;
+          font-size: 15px;
+          font-weight: 600;
+          color: #111827;
+          letter-spacing: 0.2px;
           }
-          #console-panel {
-            flex: 1;
-            min-height: 0;
-            background-color: #1e1e1e;
-            border: 1px solid #374151;
-            border-radius: 8px;
-            overflow-y: auto;
-            padding: 10px 12px;
-            color: #d4d4d4;
-            font-family: ui-monospace, Consolas, "Courier New", monospace;
-            font-size: 12px;
-            display: none;
+          .detail-toolbar-actions {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          }
+          .detail-btn {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          gap: 4px;
+          height: 28px;
+          padding: 0 10px;
+          border: 1px solid #dbe3ec;
+          border-radius: 6px;
+          background: #fff;
+          color: #374151;
+          font-size: 12px;
+          cursor: pointer;
+          transition: background 0.15s, border-color 0.15s, color 0.15s;
+          white-space: nowrap;
+          }
+          .detail-btn:hover {
+          background: #f1f5f9;
+          border-color: #c2cedd;
+          color: #111827;
+          }
+          .detail-btn.is-disabled,
+          .detail-btn:disabled {
+          opacity: 0.45;
+          cursor: not-allowed;
+          }
+          .detail-btn.is-active {
+          background: #e8f1ff;
+          border-color: #9dc2f5;
+          color: #1565c0;
+          }
+          .detail-btn.icon-only {
+          width: 28px;
+          padding: 0;
+          font-family: ui-monospace, Consolas, monospace;
+          }
+          /* —— 概要卡片 —— */
+          .detail-summary {
+          margin: 12px 16px 0;
+          padding: 12px 14px;
+          background: #fff;
+          border: 1px solid #e8eef5;
+          border-radius: 10px;
+          box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+          }
+          .detail-url-row {
+          display: flex;
+          align-items: flex-start;
+          gap: 8px;
+          }
+          .detail-url {
+          flex: 1;
+          min-width: 0;
+          font-family: ui-monospace, Consolas, monospace;
+          font-size: 12.5px;
+          line-height: 1.55;
+          color: #0f172a;
+          word-break: break-all;
+          white-space: pre-wrap;
+          user-select: text;
+          }
+          .detail-meta-row {
+          display: flex;
+          flex-wrap: wrap;
+          gap: 8px;
+          align-items: center;
+          margin-top: 10px;
+          }
+          .meta-chip {
+          display: inline-flex;
+          align-items: center;
+          gap: 5px;
+          padding: 3px 9px;
+          border-radius: 999px;
+          background: #f3f6fa;
+          border: 1px solid #e8eef5;
+          font-size: 12px;
+          color: #374151;
+          white-space: nowrap;
+          font-variant-numeric: tabular-nums;
+          }
+          .meta-chip .lbl { color: #7b8794; }
+          .meta-chip .val { font-weight: 600; color: #111827; }
+          .meta-chip.ok { background: #ecfdf3; border-color: #c7f0d8; }
+          .meta-chip.ok .val { color: #15803d; }
+          .meta-chip.warn { background: #fff8e6; border-color: #f5e0b0; }
+          .meta-chip.warn .val { color: #a16207; }
+          .meta-chip.err { background: #fef2f2; border-color: #f6d5d5; }
+          .meta-chip.err .val { color: #b91c1c; }
+          /* —— 标签页 —— */
+          .detail-tabbar {
+          display: flex;
+          gap: 4px;
+          margin: 12px 16px 0;
+          padding: 4px;
+          background: #eef2f7;
+          border-radius: 10px;
+          position: sticky;
+          top: 53px;
+          z-index: 4;
+          }
+          .detail-tab {
+          flex: 0 0 auto;
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          padding: 7px 14px;
+          border: none;
+          border-radius: 7px;
+          background: transparent;
+          color: #5b6775;
+          font-size: 12.5px;
+          cursor: pointer;
+          transition: background 0.15s, color 0.15s, box-shadow 0.15s;
+          }
+          .detail-tab:hover { color: #111827; background: rgba(255, 255, 255, 0.7); }
+          .detail-tab.active {
+          background: #fff;
+          color: #1565c0;
+          font-weight: 600;
+          box-shadow: 0 1px 3px rgba(15, 23, 42, 0.12);
+          }
+          .detail-tab .tab-count {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          min-width: 17px;
+          height: 17px;
+          padding: 0 5px;
+          border-radius: 9px;
+          background: #dbe4ef;
+          color: #4b5563;
+          font-size: 10.5px;
+          font-weight: 600;
+          }
+          .detail-tab.active .tab-count { background: #dbeafe; color: #1d4ed8; }
+          .detail-tab .tab-dot {
+          width: 6px;
+          height: 6px;
+          border-radius: 50%;
+          background: #ef6c00;
+          }
+          /* —— 内容卡片 —— */
+          .detail-pane { display: none; margin: 12px 16px 0; }
+          .detail-pane.active { display: block; }
+          .detail-card {
+          background: #fff;
+          border: 1px solid #e8eef5;
+          border-radius: 10px;
+          box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+          overflow: hidden;
+          }
+          .detail-card-head {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          flex-wrap: wrap;
+          padding: 9px 12px;
+          background: #fbfdff;
+          border-bottom: 1px solid #eef3f9;
+          }
+          .detail-card-title {
+          font-size: 13px;
+          font-weight: 600;
+          color: #111827;
+          margin-right: 2px;
+          }
+          .detail-badges {
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          flex-wrap: wrap;
+          }
+          .detail-badge {
+          display: inline-flex;
+          align-items: center;
+          padding: 1px 7px;
+          border-radius: 999px;
+          font-size: 10.5px;
+          font-weight: 600;
+          letter-spacing: 0.2px;
+          background: #eef2f7;
+          color: #64748b;
+          }
+          .detail-badge.json { background: #eaf2ff; color: #1d4ed8; }
+          .detail-badge.form { background: #f0fdf4; color: #15803d; }
+          .detail-badge.text { background: #f5f3ff; color: #6d28d9; }
+          .detail-badge.binary { background: #fff7ed; color: #c2410c; }
+          .detail-badge.encrypted { background: #fff4e5; color: #b45309; }
+          .detail-badge.decrypted { background: #ecfdf3; color: #15803d; }
+          .detail-badge.failed { background: #fef2f2; color: #b91c1c; }
+          .detail-card-actions {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          margin-left: auto;
+          }
+          .detail-card-body {
+          padding: 10px 12px 12px;
+          max-height: 62vh;
+          overflow: auto;
+          font-size: 12px;
+          }
+          .detail-card-body > pre {
+          margin: 0;
+          background: #fbfdff;
+          }
+          /* —— JSON 树 —— */
+          .jt-root {
+          font-family: ui-monospace, Consolas, "Courier New", monospace;
+          font-size: 12px;
+          line-height: 1.6;
+          color: #1f2937;
+          }
+          .jt-node { position: relative; }
+          .jt-children {
+          margin-left: 14px;
+          padding-left: 8px;
+          border-left: 1px dashed #e2e8f0;
+          }
+          .jt-line {
+          display: flex;
+          align-items: flex-start;
+          gap: 4px;
+          padding: 1px 4px;
+          border-radius: 4px;
+          word-break: break-all;
+          }
+          .jt-line:hover { background: #f5f9ff; }
+          .jt-line.jt-head { cursor: pointer; user-select: none; }
+          .jt-toggle {
+          flex: 0 0 12px;
+          width: 12px;
+          color: #94a3b8;
+          font-size: 10px;
+          line-height: 18px;
+          text-align: center;
+          transition: transform 0.12s ease;
+          }
+          .jt-node.is-open > .jt-line .jt-toggle { transform: rotate(90deg); }
+          .jt-node:not(.is-open) > .jt-children { display: none; }
+          .jt-node:not(.is-open) > .jt-close-line { display: none; }
+          .jt-node.is-open > .jt-collapsed-mark { display: none; }
+          .jt-key { color: #0f766e; }
+          .jt-sep { color: #94a3b8; }
+          .jt-bracket { color: #64748b; }
+          .jt-meta {
+          color: #94a3b8;
+          font-size: 10.5px;
+          margin-left: 4px;
+          }
+          .jt-collapsed-mark { color: #94a3b8; }
+          .jt-string { color: #b91c1c; }
+          .jt-number { color: #9a3412; }
+          .jt-boolean { color: #1d4ed8; }
+          .jt-null { color: #7c3aed; }
+          .jt-string-empty { color: #a1a1aa; font-style: italic; }
+          .jt-value {
+          cursor: text;
+          word-break: break-all;
+          white-space: pre-wrap;
+          }
+          .jt-value[title] { cursor: copy; }
+          .jt-base64 {
+          display: inline-block;
+          padding: 0 6px;
+          border-radius: 4px;
+          background: #fff7ed;
+          border: 1px solid #fed7aa;
+          color: #b45309;
+          font-size: 11px;
+          cursor: pointer;
+          }
+          .jt-base64:hover { background: #ffedd5; }
+          .jt-enc {
+          display: inline-block;
+          max-width: 100%;
+          padding: 0 6px;
+          border-radius: 4px;
+          background: #fef3f2;
+          border: 1px solid #fecaca;
+          color: #b91c1c;
+          font-size: 11px;
+          word-break: break-all;
+          cursor: pointer;
+          }
+          .jt-enc:hover { background: #fee2e2; }
+          .jt-more {
+          border: none;
+          background: #eef4ff;
+          color: #1d4ed8;
+          border-radius: 4px;
+          font-size: 10.5px;
+          padding: 0 6px;
+          margin-left: 4px;
+          cursor: pointer;
+          }
+          .jt-limit {
+          margin-top: 6px;
+          color: #a16207;
+          font-size: 11px;
+          }
+          /* —— 表单表格 —— */
+          .detail-form-table {
+          width: 100%;
+          border-collapse: separate;
+          border-spacing: 0;
+          font-size: 12px;
+          }
+          .detail-form-table th {
+          text-align: left;
+          padding: 6px 10px;
+          background: #f8fafc;
+          color: #64748b;
+          font-weight: 600;
+          font-size: 11.5px;
+          border-bottom: 1px solid #eef3f9;
+          position: sticky;
+          top: 0;
+          }
+          .detail-form-table td {
+          padding: 6px 10px;
+          border-bottom: 1px solid #f1f5f9;
+          vertical-align: top;
+          font-family: ui-monospace, Consolas, monospace;
+          word-break: break-all;
+          }
+          .detail-form-table tr:last-child td { border-bottom: none; }
+          .detail-form-table tr:hover td { background: #f9fbff; }
+          .detail-form-table .form-key { color: #0f766e; white-space: nowrap; width: 34%; }
+          .detail-form-table .form-val { color: #1f2937; white-space: pre-wrap; }
+          .detail-form-table .form-val .file-tag { color: #b45309; }
+          .form-copy-btn {
+          margin-left: 6px;
+          border: none;
+          background: transparent;
+          color: #94a3b8;
+          cursor: pointer;
+          font-size: 11px;
+          padding: 0 2px;
+          opacity: 0;
+          transition: opacity 0.12s;
+          }
+          .detail-form-table tr:hover .form-copy-btn { opacity: 1; }
+          .detail-empty {
+          padding: 20px;
+          text-align: center;
+          color: #94a3b8;
+          font-size: 12px;
+          }
+          .detail-decrypt-error {
+          margin-top: 8px;
+          padding: 8px 10px;
+          border-radius: 6px;
+          background: #fef2f2;
+          border: 1px solid #f6d5d5;
+          color: #b91c1c;
+          font-size: 11.5px;
+          line-height: 1.55;
+          word-break: break-all;
+          }
+          /* —— 抽屉底部 —— */
+          #api-detail-panel .detail-footnote {
+          margin: 10px 16px 0;
+          font-size: 11px;
+          color: #94a3b8;
+          line-height: 1.6;
+          }
+          .console-panel-wrap {
+          flex: 1;
+          min-height: 0;
+          display: none;
+          flex-direction: column;
+          background-color: #1a1d23;
+          border: 1px solid #2f3542;
+          border-radius: 10px;
+          overflow: hidden;
+          }
+          .console-toolbar {
+          display: flex;
+          align-items: center;
+          gap: 10px;
+          flex-wrap: wrap;
+          padding: 8px 10px;
+          background: #14171c;
+          border-bottom: 1px solid #2a2f3a;
+          flex-shrink: 0;
+          }
+          .console-filters { display: flex; gap: 4px; }
+          .console-filter {
+          border: 1px solid transparent;
+          background: transparent;
+          color: #8b95a5;
+          font-size: 11px;
+          padding: 3px 9px;
+          border-radius: 6px;
+          cursor: pointer;
+          transition: background .12s, color .12s;
+          }
+          .console-filter:hover { background: #232833; color: #cbd5e1; }
+          .console-filter.active { background: #2b3648; color: #93c5fd; border-color: #3b4a63; }
+          .console-search { margin-left: auto; }
+          .console-search input {
+          width: 180px;
+          box-sizing: border-box;
+          padding: 5px 9px;
+          border: 1px solid #2f3542;
+          border-radius: 6px;
+          background: #1a1d23;
+          color: #cbd5e1;
+          font-size: 11.5px;
+          outline: none;
+          transition: border-color .15s, box-shadow .15s;
+          }
+          .console-search input::placeholder { color: #5b6474; }
+          .console-search input:focus { border-color: #3b82f6; box-shadow: 0 0 0 3px rgba(59,130,246,.15); }
+          .console-total { font-size: 10.5px; color: #6b7280; font-variant-numeric: tabular-nums; }
+          .console-logs {
+          flex: 1;
+          min-height: 0;
+          overflow-y: auto;
+          padding: 8px 10px;
+          color: #d4d4d4;
+          font-family: ui-monospace, Consolas, "Courier New", monospace;
+          font-size: 12px;
           }
           .console-log {
-            margin-bottom: 4px;
-            padding: 4px 6px;
-            border-radius: 3px;
-            white-space: pre-wrap;
-            word-break: break-all;
+          margin-bottom: 5px;
+          padding: 6px 9px;
+          border-radius: 6px;
+          border-left: 3px solid transparent;
+          white-space: pre-wrap;
+          word-break: break-word;
+          transition: background-color 0.12s;
           }
-          .console-log.log { color: #d4d4d4; }
-          .console-log.error { color: #f44336; background-color: rgba(244, 67, 54, 0.1); }
-          .console-log.warn { color: #ff9800; background-color: rgba(255, 152, 0, 0.1); }
-          .console-log.info { color: #2196f3; background-color: rgba(33, 150, 243, 0.1); }
-          .console-log.debug { color: #9e9e9e; background-color: rgba(158, 158, 158, 0.1); }
+          .console-log:hover { background-color: rgba(255, 255, 255, 0.04); }
+          .console-log.log { color: #d4d4d4; border-left-color: #475569; }
+          .console-log.error { color: #fca5a5; background-color: rgba(244, 67, 54, 0.1); border-left-color: #ef4444; }
+          .console-log.warn { color: #fcd34d; background-color: rgba(255, 152, 0, 0.1); border-left-color: #f59e0b; }
+          .console-log.info { color: #7dd3fc; background-color: rgba(33, 150, 243, 0.1); border-left-color: #2196F3; }
+          .console-log.debug { color: #a3a3a3; background-color: rgba(158, 158, 158, 0.08); border-left-color: #64748b; }
+          .console-log-head {
+          display: flex; align-items: center; gap: 8px; margin-bottom: 3px;
+          }
+          .console-type {
+          flex-shrink: 0; font-size: 9.5px; font-weight: 700; letter-spacing: 0.4px;
+          padding: 1px 5px; border-radius: 3px; background: rgba(255, 255, 255, 0.1);
+          color: inherit; opacity: 0.85;
+          }
+          .console-time {
+          font-size: 10.5px; color: #6b7280; font-variant-numeric: tabular-nums;
+          }
+          .console-copy {
+          margin-left: auto; border: none; background: transparent;
+          color: #6b7280; font-size: 10.5px; cursor: pointer; padding: 0 2px;
+          opacity: 0; transition: opacity 0.12s, color 0.12s;
+          }
+          .console-log:hover .console-copy { opacity: 1; }
+          .console-copy:hover { color: #cbd5e1; }
+          .console-content { display: block; }
           .storage-panel {
-            flex: 1;
-            min-height: 0;
-            display: none;
-            flex-direction: column;
-            overflow: hidden;
+          flex: 1;
+          min-height: 0;
+          display: none;
+          flex-direction: column;
+          overflow: hidden;
           }
           .storage-panel .storage-header {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            margin-bottom: 8px;
-            flex-shrink: 0;
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+          gap: 10px;
+          margin-bottom: 10px;
+          flex-shrink: 0;
+          }
+          .storage-panel .storage-header .storage-title {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          min-width: 0;
+          }
+          .storage-panel .storage-header .storage-icon {
+          width: 26px; height: 26px; border-radius: 8px;
+          display: inline-flex; align-items: center; justify-content: center;
+          font-size: 13px; flex-shrink: 0;
+          background: #eef4ff; color: #1d4ed8;
           }
           .storage-panel .storage-header h3 {
-            margin: 0;
-            font-size: 14px;
+          margin: 0;
+          font-size: 14px;
+          font-weight: 600;
+          color: #111827;
+          }
+          .storage-panel .storage-header .storage-sub {
+          font-size: 11px; color: #94a3b8; margin-top: 1px;
           }
           .storage-panel .storage-body {
-            flex: 1;
-            min-height: 0;
-            background-color: #fff;
-            border: 1px solid #e5e7eb;
-            border-radius: 8px;
-            padding: 10px;
-            overflow-y: auto;
+          flex: 1;
+          min-height: 0;
+          background-color: #f8fafc;
+          border: 1px solid #e8eef5;
+          border-radius: 10px;
+          padding: 10px;
+          overflow-y: auto;
           }
+
+          /* —— 存储键值卡片 —— */
+          .kv-toolbar {
+          display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+          margin-bottom: 8px; position: sticky; top: -10px; z-index: 2;
+          padding: 8px 2px; background: linear-gradient(#f8fafc 70%, rgba(248,250,252,0));
+          }
+          .kv-count { font-size: 11.5px; color: #64748b; font-variant-numeric: tabular-nums; }
+          .kv-search { position: relative; margin-left: auto; width: min(300px, 60%); }
+          .kv-search input {
+          width: 100%; box-sizing: border-box;
+          padding: 6px 26px 6px 10px;
+          border: 1px solid #dbe3ec; border-radius: 7px;
+          font-size: 12px; outline: none; background: #fff; color: #0f172a;
+          transition: border-color .15s, box-shadow .15s;
+          }
+          .kv-search input:focus { border-color: #2196F3; box-shadow: 0 0 0 3px rgba(33,150,243,.12); }
+          .kv-search-clear {
+          position: absolute; right: 4px; top: 50%; transform: translateY(-50%);
+          width: 18px; height: 18px; border: none; border-radius: 50%;
+          background: #eef2f7; color: #64748b; font-size: 12px; line-height: 1;
+          cursor: pointer; padding: 0;
+          }
+          .kv-search-clear:hover { background: #e2e8f0; color: #111827; }
+          .kv-note {
+          font-size: 11px; color: #94a3b8; margin: 0 0 8px; line-height: 1.5;
+          }
+          .kv-list { display: flex; flex-direction: column; gap: 6px; }
+          .kv-row {
+          background: #fff; border: 1px solid #e8eef5; border-radius: 8px;
+          overflow: hidden; transition: border-color .12s, box-shadow .12s;
+          }
+          .kv-row:hover { border-color: #d5e2f2; box-shadow: 0 1px 4px rgba(15,23,42,.05); }
+          .kv-head {
+          display: flex; align-items: center; gap: 8px;
+          padding: 7px 10px; cursor: pointer; user-select: none;
+          }
+          .kv-key {
+          font-family: ui-monospace, Consolas, monospace;
+          font-size: 12px; color: #0f766e; font-weight: 600;
+          overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+          min-width: 0; flex: 1 1 auto;
+          }
+          .kv-kind {
+          flex-shrink: 0; font-size: 10px; padding: 1px 6px; border-radius: 999px;
+          background: #eef2f7; color: #64748b; font-weight: 600;
+          }
+          .kv-kind.object, .kv-kind.array { background: #eaf2ff; color: #1d4ed8; }
+          .kv-kind.number { background: #fff7ed; color: #c2410c; }
+          .kv-kind.boolean { background: #f5f3ff; color: #6d28d9; }
+          .kv-kind.null { background: #f1f5f9; color: #94a3b8; }
+          .kv-kind.binary { background: #fff7ed; color: #b45309; }
+          .kv-size { flex-shrink: 0; font-size: 10.5px; color: #a1a1aa; font-variant-numeric: tabular-nums; }
+          .kv-copy {
+          flex-shrink: 0; border: none; background: transparent; color: #94a3b8;
+          font-size: 10.5px; cursor: pointer; padding: 0 2px; opacity: 0;
+          transition: opacity .12s, color .12s;
+          }
+          .kv-row:hover .kv-copy { opacity: 1; }
+          .kv-copy:hover { color: #1565c0; }
+          .kv-toggle { flex-shrink: 0; color: #94a3b8; font-size: 10px; width: 12px; text-align: center; }
+          .kv-body { display: none; padding: 0 10px 10px; }
+          .kv-row.is-open .kv-body { display: block; }
+          .kv-body pre {
+          margin: 0; padding: 8px 10px; background: #fbfdff; border: 1px solid #eef3f9;
+          border-radius: 6px; font-size: 11.5px; line-height: 1.5;
+          white-space: pre-wrap; word-break: break-all;
+          }
+          .kv-body .jt-root { font-size: 11.5px; }
+          .kv-empty-value { color: #a1a1aa; font-style: italic; }
+          .kv-no-result { padding: 24px; text-align: center; color: #94a3b8; font-size: 12px; }
           pre {
-            white-space: pre-wrap;
-            word-wrap: break-word;
-            background-color: #f8fafc;
-            border: 1px solid #eef2f7;
-            padding: 10px;
-            border-radius: 6px;
-            overflow-x: auto;
-            font-size: 12px;
-            line-height: 1.45;
-            margin: 0 0 8px 0;
+          white-space: pre-wrap;
+          word-wrap: break-word;
+          background-color: #f8fafc;
+          border: 1px solid #eef2f7;
+          padding: 10px;
+          border-radius: 6px;
+          overflow-x: auto;
+          font-size: 12px;
+          line-height: 1.45;
+          margin: 0 0 8px 0;
           }
           h3, h4 {
-            margin-top: 14px;
-            margin-bottom: 8px;
-            color: #111827;
+          margin-top: 14px;
+          margin-bottom: 8px;
+          color: #111827;
           }
           h3:first-child, h4:first-child { margin-top: 0; }
           #back-to-top-btn {
-            position: fixed;
-            bottom: 20px;
-            right: 20px;
-            width: 40px;
-            height: 40px;
-            border-radius: 50%;
-            background-color: #2196F3;
-            color: white;
-            border: none;
-            cursor: pointer;
-            display: none;
-            align-items: center;
-            justify-content: center;
-            font-size: 20px;
-            box-shadow: 0 2px 8px rgba(0,0,0,0.25);
-            z-index: 1000;
-            transition: opacity 0.3s;
-            padding: 0;
+          position: fixed;
+          bottom: 20px;
+          right: 20px;
+          width: 40px;
+          height: 40px;
+          border-radius: 50%;
+          background-color: #2196F3;
+          color: white;
+          border: none;
+          cursor: pointer;
+          display: none;
+          align-items: center;
+          justify-content: center;
+          font-size: 20px;
+          box-shadow: 0 2px 8px rgba(0,0,0,0.25);
+          z-index: 1000;
+          transition: opacity 0.3s;
+          padding: 0;
           }
           #back-to-top-btn:hover {
-            background-color: #1976D2;
+          background-color: #1976D2;
           }
           .base64-download-btn {
-            padding: 4px 12px;
-            font-size: 12px;
-            background-color: #4CAF50;
-            color: white;
-            border: 1px solid #45a049;
-            border-radius: 4px;
-            cursor: pointer;
-            margin: 5px 5px 5px 0;
-            display: inline-block;
+          padding: 4px 12px;
+          font-size: 12px;
+          background-color: #4CAF50;
+          color: white;
+          border: 1px solid #45a049;
+          border-radius: 4px;
+          cursor: pointer;
+          margin: 5px 5px 5px 0;
+          display: inline-block;
           }
           .base64-download-btn:hover {
-            background-color: #45a049;
+          background-color: #45a049;
           }
           .file-preview-modal {
-            display: none;
-            position: fixed;
-            z-index: 10000;
-            left: 0;
-            top: 0;
-            width: 100%;
-            height: 100%;
-            background-color: rgba(0,0,0,0.9);
+          display: none;
+          position: fixed;
+          z-index: 10000;
+          left: 0;
+          top: 0;
+          width: 100%;
+          height: 100%;
+          background-color: rgba(0,0,0,0.9);
           }
           .file-preview-content {
-            position: relative;
-            margin: auto;
-            padding: 0;
-            width: 90%;
-            max-width: 1200px;
-            height: 90%;
-            margin-top: 2%;
+          position: relative;
+          margin: auto;
+          padding: 0;
+          width: 90%;
+          max-width: 1200px;
+          height: 90%;
+          margin-top: 2%;
           }
           .file-preview-close {
-            position: absolute;
-            top: 15px;
-            right: 35px;
-            color: #f1f1f1;
-            font-size: 40px;
-            font-weight: bold;
-            cursor: pointer;
-            z-index: 10001;
+          position: absolute;
+          top: 15px;
+          right: 35px;
+          color: #f1f1f1;
+          font-size: 40px;
+          font-weight: bold;
+          cursor: pointer;
+          z-index: 10001;
           }
           .file-preview-close:hover,
           .file-preview-close:focus {
-            color: #bbb;
+          color: #bbb;
           }
           .file-preview-iframe {
-            width: 100%;
-            height: 100%;
-            border: none;
-            background: white;
+          width: 100%;
+          height: 100%;
+          border: none;
+          background: white;
           }
           .file-preview-img {
-            max-width: 100%;
-            max-height: 100%;
-            display: block;
-            margin: auto;
+          max-width: 100%;
+          max-height: 100%;
+          display: block;
+          margin: auto;
           }
-          table {
-            width: 100%;
-            border-collapse: collapse;
+          /* 存储面板（LocalStorage/SessionStorage/Cookie）通用表格样式 */
+          .storage-body table {
+          width: 100%;
+          border-collapse: collapse;
           }
-          table th, table td {
-            text-align: left;
-            padding: 8px 10px;
-            border-bottom: 1px solid #eee;
-            vertical-align: top;
+          .storage-body table th,
+          .storage-body table td {
+          text-align: left;
+          padding: 8px 10px;
+          border-bottom: 1px solid #eee;
+          vertical-align: top;
           }
-          table th {
-            background: #f9fafb;
-            color: #4b5563;
-            font-size: 12px;
-          }
-        </style>
+          .storage-body table th {
+          background: #f9fafb;
+          color: #4b5563;
+          font-size: 12px;
+          }</style>
       </head>
       <body>
         <div class="app-header">
-          <h2>API请求监控工具</h2>
+          <div class="app-title">
+            <span class="logo">📡</span>
+            <h2>API请求监控工具</h2>
+            <span class="req-counter" id="req-counter">0 条</span>
+          </div>
           <div class="controls">
             <button id="clear-history-button" class="btn-clear">清空历史</button>
             <button id="close-window-button" class="btn-close">关闭窗口</button>
@@ -1546,24 +2785,57 @@
           <div id="api-panel">
             <div id="api-request-list"></div>
           </div>
-          <div id="console-panel"></div>
+          <div id="console-panel" class="console-panel-wrap">
+            <div class="console-toolbar">
+              <div class="console-filters" id="console-filters">
+                <button class="console-filter active" data-type="all">全部</button>
+                <button class="console-filter" data-type="error">错误</button>
+                <button class="console-filter" data-type="warn">警告</button>
+                <button class="console-filter" data-type="info">信息</button>
+                <button class="console-filter" data-type="log">日志</button>
+              </div>
+              <div class="console-search">
+                <input id="console-search-input" type="text" placeholder="搜索日志…" />
+              </div>
+              <span class="console-total" id="console-total"></span>
+            </div>
+            <div id="console-logs" class="console-logs"></div>
+          </div>
           <div id="localstorage-panel" class="storage-panel">
             <div class="storage-header">
-              <h3>LocalStorage 内容</h3>
+              <div class="storage-title">
+                <span class="storage-icon">💾</span>
+                <div>
+                  <h3>LocalStorage</h3>
+                  <div class="storage-sub">当前域永久存储</div>
+                </div>
+              </div>
               <button id="refresh-localstorage" class="btn-primary">刷新</button>
             </div>
             <div id="localstorage-content" class="storage-body"></div>
           </div>
           <div id="sessionstorage-panel" class="storage-panel">
             <div class="storage-header">
-              <h3>SessionStorage 内容</h3>
+              <div class="storage-title">
+                <span class="storage-icon">🗂️</span>
+                <div>
+                  <h3>SessionStorage</h3>
+                  <div class="storage-sub">当前标签页会话存储</div>
+                </div>
+              </div>
               <button id="refresh-sessionstorage" class="btn-primary">刷新</button>
             </div>
             <div id="sessionstorage-content" class="storage-body"></div>
           </div>
           <div id="cookie-panel" class="storage-panel">
             <div class="storage-header">
-              <h3>Cookie 内容</h3>
+              <div class="storage-title">
+                <span class="storage-icon">🍪</span>
+                <div>
+                  <h3>Cookie</h3>
+                  <div class="storage-sub">仅可读取非 HttpOnly</div>
+                </div>
+              </div>
               <button id="refresh-cookie" class="btn-primary">刷新</button>
             </div>
             <div id="cookie-content" class="storage-body"></div>
@@ -1652,6 +2924,29 @@
         cookieTab.addEventListener("click", function () {
           switchTab("cookie");
         });
+      // 控制台筛选：类型按钮 + 搜索框
+      const filterBar = monitorWindow.document.getElementById("console-filters");
+      if (filterBar) {
+        filterBar.addEventListener("click", (e) => {
+          const btn = e.target.closest && e.target.closest(".console-filter");
+          if (!btn) return;
+          const type = btn.getAttribute("data-type") || "all";
+          consoleFilterType = type;
+          Array.prototype.forEach.call(
+            filterBar.querySelectorAll(".console-filter"),
+            (b) => b.classList.toggle("active", b === btn)
+          );
+          applyConsoleFilter();
+        });
+      }
+      const consoleSearch = monitorWindow.document.getElementById("console-search-input");
+      if (consoleSearch) {
+        consoleSearch.addEventListener("input", () => {
+          consoleSearchText = consoleSearch.value || "";
+          applyConsoleFilter();
+        });
+      }
+
       if (refreshLocalstorage)
         refreshLocalstorage.addEventListener(
           "click",
@@ -1842,14 +3137,17 @@
       }
     };
 
-    // 监听窗口关闭事件
+    // 监听窗口关闭事件：仅释放引用，不在这里停监控
+    // （窗口关闭不应停止网络拦截；监控开关由菜单控制）
     monitorWindow.addEventListener("beforeunload", () => {
-      monitorWindow = null;
-      currentlyOpenRequestId = null;
-      // 停止监控
-      if (isMonitoring) {
-        toggleMonitoring();
+      if (monitorWindow) {
+        try {
+          monitorWindow = null;
+        } catch (e) {
+          /* ignore */
+        }
       }
+      currentlyOpenRequestId = null;
     });
 
     // 初始化时全量填充列表与控制台（增量路径不会自动带回历史）
@@ -1857,6 +3155,7 @@
     updateConsoleLogs();
   }
 
+  // ========== ui/base.js ==========
   // 打开/关闭请求详情抽屉（从右向左）
   function openDetailDrawer() {
     if (!monitorWindow || monitorWindow.closed) return;
@@ -1921,7 +3220,7 @@
       if (apiPanel) apiPanel.style.display = "flex";
     } else if (tabName === "console") {
       consoleTab.classList.add("active");
-      consolePanel.style.display = "block";
+      consolePanel.style.display = "flex";
       updateConsoleLogs();
     } else if (tabName === "localstorage") {
       localStorageTab.classList.add("active");
@@ -1994,75 +3293,190 @@
     return wrapper;
   }
 
-  // 公共 KV 表格渲染（LocalStorage / SessionStorage / Cookie 共用）
-  function renderKeyValueTable(monitorWindow, contentElement, data, emptyText) {
+  // 值的类型标签（存储面板用）
+  function storageValueKind(value) {
+    if (value === null) return { label: "null", cls: "null" };
+    if (Array.isArray(value)) return { label: "Array(" + value.length + ")", cls: "array" };
+    if (typeof value === "object") {
+      return { label: "Object(" + Object.keys(value).length + ")", cls: "object" };
+    }
+    if (typeof value === "number") return { label: "Number", cls: "number" };
+    if (typeof value === "boolean") return { label: "Boolean", cls: "boolean" };
+    const text = String(value == null ? "" : value);
+    if (looksLikeBase64File(text)) return { label: "Base64", cls: "binary" };
+    if (text.length > 200) return { label: "Text(" + text.length + ")", cls: "text" };
+    return { label: "String", cls: "text" };
+  }
+
+  // 存储面板：单条键值卡片（可折叠 + 复制 + 搜索高亮）
+  function buildStorageRow(doc, key, value) {
+    const row = doc.createElement("div");
+    row.className = "kv-row";
+
+    const head = doc.createElement("div");
+    head.className = "kv-head";
+
+    const keyEl = doc.createElement("span");
+    keyEl.className = "kv-key";
+    keyEl.textContent = key;
+    keyEl.title = key;
+    head.appendChild(keyEl);
+
+    const kind = storageValueKind(value);
+    const kindEl = doc.createElement("span");
+    kindEl.className = "kv-kind " + kind.cls;
+    kindEl.textContent = kind.label;
+    head.appendChild(kindEl);
+
+    const sizeEl = doc.createElement("span");
+    sizeEl.className = "kv-size";
+    const rawText =
+      value && typeof value === "object" ? JSON.stringify(value, null, 2) : String(value == null ? "" : value);
+    sizeEl.textContent = formatBytesSize(rawText.length);
+    head.appendChild(sizeEl);
+
+    const copyBtn = doc.createElement("button");
+    copyBtn.className = "kv-copy";
+    copyBtn.textContent = "复制";
+    copyBtn.title = "复制该值";
+    copyBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      copyTextToMonitor(rawText);
+    });
+    head.appendChild(copyBtn);
+
+    const toggleEl = doc.createElement("span");
+    toggleEl.className = "kv-toggle";
+    toggleEl.textContent = "▾";
+    head.appendChild(toggleEl);
+
+    const bodyEl = doc.createElement("div");
+    bodyEl.className = "kv-body";
+    if (value && typeof value === "object") {
+      try {
+        bodyEl.appendChild(createJsonTree(doc, value));
+      } catch (e) {
+        const pre = doc.createElement("pre");
+        pre.textContent = rawText;
+        bodyEl.appendChild(pre);
+      }
+    } else {
+      const pre = doc.createElement("pre");
+      pre.textContent = rawText || "(空字符串)";
+      if (!rawText) pre.className = "kv-empty-value";
+      bodyEl.appendChild(pre);
+    }
+
+    const collapsedByDefault = rawText.length > 300;
+    if (!collapsedByDefault) row.classList.add("is-open");
+    toggleEl.textContent = collapsedByDefault ? "▸" : "▾";
+
+    head.addEventListener("click", (e) => {
+      if (e.target.closest && e.target.closest("button")) return;
+      const open = row.classList.toggle("is-open");
+      toggleEl.textContent = open ? "▾" : "▸";
+    });
+
+    row.appendChild(head);
+    row.appendChild(bodyEl);
+    row.dataset.search = (key + " " + rawText.slice(0, 500)).toLowerCase();
+    return row;
+  }
+
+  // 存储面板错误提示（错误信息来自浏览器，走 textContent 避免注入）
+  function renderStorageError(contentElement, prefix, error) {
     contentElement.innerHTML = "";
-    if (!data || Object.keys(data).length === 0) {
-      contentElement.innerHTML =
-        '<div style="color: #666; text-align: center; padding: 20px;">' +
-        emptyText +
-        "</div>";
+    const box = monitorWindow.document.createElement("div");
+    box.style.cssText = "color:#f44336;padding:10px;word-break:break-all;";
+    box.textContent = prefix + ": " + (error && error.message ? error.message : String(error));
+    contentElement.appendChild(box);
+  }
+
+  /**
+   * 公共存储面板渲染（LocalStorage / SessionStorage / Cookie 共用）
+   * options: { emptyText, note, source }
+   */
+  function renderKeyValueTable(monitorWindow, contentElement, data, emptyText, options) {
+    options = options || {};
+    const doc = monitorWindow.document;
+    contentElement.innerHTML = "";
+
+    const entries = data && typeof data === "object" ? Object.entries(data) : [];
+    if (entries.length === 0) {
+      const empty = doc.createElement("div");
+      empty.className = "api-empty-state";
+      const icon = doc.createElement("div");
+      icon.className = "icon";
+      icon.textContent = "🗂️";
+      const title = doc.createElement("div");
+      title.className = "title";
+      title.textContent = emptyText || "暂无数据";
+      empty.appendChild(icon);
+      empty.appendChild(title);
+      contentElement.appendChild(empty);
       return;
     }
 
-    const table = monitorWindow.document.createElement("table");
-    table.style.width = "100%";
-    table.style.borderCollapse = "collapse";
-    table.style.fontSize = "13px";
+    // 工具栏：计数 + 搜索
+    const bar = doc.createElement("div");
+    bar.className = "kv-toolbar";
+    const countEl = doc.createElement("span");
+    countEl.className = "kv-count";
+    countEl.textContent = "共 " + entries.length + " 项";
+    bar.appendChild(countEl);
 
-    const thead = monitorWindow.document.createElement("thead");
-    const headerRow = monitorWindow.document.createElement("tr");
-    headerRow.style.backgroundColor = "#f5f5f5";
+    const searchWrap = doc.createElement("div");
+    searchWrap.className = "kv-search";
+    const searchInput = doc.createElement("input");
+    searchInput.type = "text";
+    searchInput.placeholder = "搜索键或值…";
+    const clearBtn = doc.createElement("button");
+    clearBtn.type = "button";
+    clearBtn.className = "kv-search-clear";
+    clearBtn.textContent = "×";
+    clearBtn.title = "清空搜索";
+    searchWrap.appendChild(searchInput);
+    searchWrap.appendChild(clearBtn);
+    bar.appendChild(searchWrap);
+    contentElement.appendChild(bar);
 
-    const keyHeader = monitorWindow.document.createElement("th");
-    keyHeader.textContent = "键";
-    keyHeader.style.padding = "8px";
-    keyHeader.style.border = "1px solid #ddd";
-    keyHeader.style.fontWeight = "bold";
+    if (options.note) {
+      const note = doc.createElement("div");
+      note.className = "kv-note";
+      note.textContent = options.note;
+      contentElement.appendChild(note);
+    }
 
-    const valueHeader = monitorWindow.document.createElement("th");
-    valueHeader.textContent = "值";
-    valueHeader.style.padding = "8px";
-    valueHeader.style.border = "1px solid #ddd";
-    valueHeader.style.fontWeight = "bold";
-    valueHeader.style.width = "70%";
-
-    headerRow.appendChild(keyHeader);
-    headerRow.appendChild(valueHeader);
-    thead.appendChild(headerRow);
-    table.appendChild(thead);
-
-    const tbody = monitorWindow.document.createElement("tbody");
-
-    Object.entries(data).forEach(([key, value]) => {
-      const row = monitorWindow.document.createElement("tr");
-      row.style.borderBottom = "1px solid #eee";
-      row.addEventListener("mouseenter", () => {
-        row.style.backgroundColor = "#f9f9f9";
-      });
-      row.addEventListener("mouseleave", () => {
-        row.style.backgroundColor = "";
-      });
-
-      const keyCell = monitorWindow.document.createElement("td");
-      keyCell.textContent = key;
-      keyCell.style.padding = "8px";
-      keyCell.style.border = "1px solid #ddd";
-      keyCell.style.fontFamily = "monospace";
-      keyCell.style.verticalAlign = "top";
-
-      const valueCell = monitorWindow.document.createElement("td");
-      valueCell.appendChild(createExpandableValue(monitorWindow, value));
-      valueCell.style.padding = "8px";
-      valueCell.style.border = "1px solid #ddd";
-
-      row.appendChild(keyCell);
-      row.appendChild(valueCell);
-      tbody.appendChild(row);
+    const list = doc.createElement("div");
+    list.className = "kv-list";
+    entries.forEach(([key, value]) => {
+      list.appendChild(buildStorageRow(doc, key, value));
     });
+    contentElement.appendChild(list);
 
-    table.appendChild(tbody);
-    contentElement.appendChild(table);
+    const emptySearch = doc.createElement("div");
+    emptySearch.className = "kv-no-result";
+    emptySearch.textContent = "没有匹配的键值";
+    emptySearch.style.display = "none";
+    contentElement.appendChild(emptySearch);
+
+    const applyFilter = () => {
+      const q = searchInput.value.trim().toLowerCase();
+      let shown = 0;
+      Array.prototype.forEach.call(list.children, (row) => {
+        const hit = !q || (row.dataset.search || "").indexOf(q) !== -1;
+        row.style.display = hit ? "" : "none";
+        if (hit) shown++;
+      });
+      emptySearch.style.display = shown === 0 ? "" : "none";
+      countEl.textContent = q ? "匹配 " + shown + " / " + entries.length + " 项" : "共 " + entries.length + " 项";
+    };
+    searchInput.addEventListener("input", applyFilter);
+    clearBtn.addEventListener("click", () => {
+      searchInput.value = "";
+      applyFilter();
+      searchInput.focus();
+    });
   }
 
   // 更新LocalStorage显示
@@ -2088,13 +3502,14 @@
         monitorWindow,
         contentElement,
         localStorageData,
-        "LocalStorage 为空"
+        "LocalStorage 为空",
+        { note: "当前域永久存储；JSON 值已自动解析为可折叠树。" }
       );
     } catch (error) {
       const contentElement = monitorWindow.document.getElementById(
         "localstorage-content"
       );
-      contentElement.innerHTML = `<div style="color: #f44336; padding: 10px;">获取 LocalStorage 失败: ${error.message}</div>`;
+      renderStorageError(contentElement, "获取 LocalStorage 失败", error);
     }
   }
 
@@ -2121,13 +3536,14 @@
         monitorWindow,
         contentElement,
         sessionStorageData,
-        "SessionStorage 为空"
+        "SessionStorage 为空",
+        { note: "当前标签页会话存储，关闭标签页后清空。" }
       );
     } catch (error) {
       const contentElement = monitorWindow.document.getElementById(
         "sessionstorage-content"
       );
-      contentElement.innerHTML = `<div style="color: #f44336; padding: 10px;">获取 SessionStorage 失败: ${error.message}</div>`;
+      renderStorageError(contentElement, "获取 SessionStorage 失败", error);
     }
   }
 
@@ -2161,28 +3577,77 @@
         }
       });
 
-      renderKeyValueTable(monitorWindow, contentElement, cookieData, "Cookie 为空");
+      renderKeyValueTable(monitorWindow, contentElement, cookieData, "Cookie 为空", {
+        note: "仅显示可被脚本读取的 Cookie（HttpOnly 不可见）。",
+      });
     } catch (error) {
       const contentElement =
         monitorWindow.document.getElementById("cookie-content");
-      contentElement.innerHTML = `<div style="color: #f44336; padding: 10px;">获取 Cookie 失败: ${error.message}</div>`;
+      renderStorageError(contentElement, "获取 Cookie 失败", error);
     }
   }
 
   // 构建单条控制台日志 DOM 节点
+  // 控制台日志类型配色（与 DevTools 语义对齐）
+  const CONSOLE_TYPE_STYLE = {
+    log: { cls: "log", label: "LOG" },
+    info: { cls: "info", label: "INFO" },
+    warn: { cls: "warn", label: "WARN" },
+    error: { cls: "error", label: "ERROR" },
+    debug: { cls: "debug", label: "DEBUG" },
+    trace: { cls: "debug", label: "TRACE" },
+    table: { cls: "info", label: "TABLE" },
+    dir: { cls: "info", label: "DIR" },
+    dirxml: { cls: "info", label: "DIRXML" },
+    group: { cls: "debug", label: "GROUP" },
+    groupCollapsed: { cls: "debug", label: "GROUP" },
+    groupEnd: { cls: "debug", label: "END" },
+    time: { cls: "debug", label: "TIME" },
+    timeEnd: { cls: "debug", label: "TIME" },
+    timeLog: { cls: "debug", label: "TIME" },
+    count: { cls: "debug", label: "COUNT" },
+    countReset: { cls: "debug", label: "COUNT" },
+    assert: { cls: "error", label: "ASSERT" },
+    clear: { cls: "debug", label: "CLEAR" },
+    profile: { cls: "debug", label: "PROFILE" },
+    profileEnd: { cls: "debug", label: "PROFILE" },
+    timeStamp: { cls: "debug", label: "STAMP" },
+  };
+
   function buildConsoleLogElement(log) {
-    const logElement = monitorWindow.document.createElement("div");
-    logElement.className = `console-log ${log.type}`;
+    const doc = monitorWindow.document;
+    const style = CONSOLE_TYPE_STYLE[log.type] || { cls: "log", label: String(log.type || "LOG").toUpperCase() };
+    const logElement = doc.createElement("div");
+    logElement.className = `console-log ${style.cls}`;
 
-    const timeSpan = monitorWindow.document.createElement("span");
-    timeSpan.style.color = "#888";
-    timeSpan.style.marginRight = "10px";
+    const head = doc.createElement("div");
+    head.className = "console-log-head";
+
+    const badge = doc.createElement("span");
+    badge.className = "console-type";
+    badge.textContent = style.label;
+    head.appendChild(badge);
+
+    const timeSpan = doc.createElement("span");
+    timeSpan.className = "console-time";
     timeSpan.textContent = log.timestamp;
+    head.appendChild(timeSpan);
 
-    const contentSpan = monitorWindow.document.createElement("span");
+    const copyBtn = doc.createElement("button");
+    copyBtn.className = "console-copy";
+    copyBtn.textContent = "复制";
+    copyBtn.title = "复制该条日志";
+    copyBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      copyTextToMonitor(log.content);
+    });
+    head.appendChild(copyBtn);
+
+    const contentSpan = doc.createElement("span");
+    contentSpan.className = "console-content";
     contentSpan.textContent = log.content;
 
-    logElement.appendChild(timeSpan);
+    logElement.appendChild(head);
     logElement.appendChild(contentSpan);
     return logElement;
   }
@@ -2193,13 +3658,15 @@
       return;
     }
 
-    const consolePanel = monitorWindow.document.getElementById("console-panel");
+    const consolePanel = monitorWindow.document.getElementById("console-logs");
     if (!consolePanel) return;
 
-    consolePanel.appendChild(buildConsoleLogElement(log));
+    const entry = buildConsoleLogElement(log);
+    consolePanel.appendChild(entry);
     while (consolePanel.children.length > CONSOLE_VIEW_MAX) {
       consolePanel.removeChild(consolePanel.firstChild);
     }
+    applyConsoleFilter();
     consolePanel.scrollTop = consolePanel.scrollHeight;
   }
 
@@ -2209,17 +3676,48 @@
       return;
     }
 
-    const consolePanel = monitorWindow.document.getElementById("console-panel");
+    const consolePanel = monitorWindow.document.getElementById("console-logs");
     if (!consolePanel) return;
 
     consolePanel.innerHTML = "";
-
     const recentLogs = consoleLogs.slice(-CONSOLE_VIEW_MAX);
     recentLogs.forEach((log) => {
       consolePanel.appendChild(buildConsoleLogElement(log));
     });
-
+    applyConsoleFilter();
     consolePanel.scrollTop = consolePanel.scrollHeight;
+  }
+
+  // 控制台筛选：类型 + 关键字（作用于已渲染的 DOM，避免重建）
+  let consoleFilterType = "all";
+  let consoleSearchText = "";
+
+  function applyConsoleFilter() {
+    if (!monitorWindow || monitorWindow.closed) return;
+    const doc = monitorWindow.document;
+    const logs = doc.getElementById("console-logs");
+    if (!logs) return;
+    const totalEl = doc.getElementById("console-total");
+    const rows = Array.prototype.slice.call(logs.children);
+    let shown = 0;
+    const q = consoleSearchText.trim().toLowerCase();
+    rows.forEach((row) => {
+      const type = (row.className.match(/console-log\s+(\w+)/) || [])[1] || "log";
+      let typeOk = consoleFilterType === "all";
+      if (!typeOk) {
+        if (consoleFilterType === "error") typeOk = type === "error";
+        else if (consoleFilterType === "warn") typeOk = type === "warn";
+        else if (consoleFilterType === "info") typeOk = type === "info";
+        else if (consoleFilterType === "log") typeOk = type === "log";
+      }
+      const textOk = !q || (row.textContent || "").toLowerCase().indexOf(q) !== -1;
+      const hit = typeOk && textOk;
+      row.style.display = hit ? "" : "none";
+      if (hit) shown++;
+    });
+    if (totalEl) {
+      totalEl.textContent = q || consoleFilterType !== "all" ? "匹配 " + shown + " / " + rows.length : "共 " + rows.length + " 条";
+    }
   }
 
   // 获取当前域名的唯一标识
@@ -2307,15 +3805,732 @@
     return monitorKeywords;
   }
 
+  // ========== ui/settings.js ==========
+  function openSettingsDialog() {
+    const existing = document.getElementById("api-monitor-settings-overlay");
+    if (existing) existing.remove();
+
+    const cfg = getDecryptConfig();
+    const keywords = getMonitorKeywords();
+
+    // 样式注入一次（含暗色支持与动效）
+    const styleId = "api-monitor-settings-style";
+    if (!document.getElementById(styleId)) {
+      const style = document.createElement("style");
+      style.id = styleId;
+      style.textContent = `
+        #api-monitor-settings-overlay {
+          position: fixed; inset: 0; z-index: 2147483646;
+          background: rgba(15, 23, 42, 0.45);
+          display: flex; align-items: center; justify-content: center;
+          font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", Arial, sans-serif;
+          animation: apiSettingsFade .16s ease;
+        }
+        @keyframes apiSettingsFade { from { opacity: 0; } to { opacity: 1; } }
+        .api-settings-panel {
+          width: min(520px, 94vw);
+          max-height: 88vh;
+          display: flex;
+          flex-direction: column;
+          background: #fff;
+          border-radius: 14px;
+          box-shadow: 0 20px 60px rgba(15, 23, 42, .3);
+          overflow: hidden;
+          animation: apiSettingsPop .18s cubic-bezier(.2,.9,.3,1.1);
+        }
+        @keyframes apiSettingsPop { from { transform: translateY(8px) scale(.985); opacity: .6; } to { transform: none; opacity: 1; } }
+        .api-settings-head {
+          display: flex; align-items: center; justify-content: space-between;
+          padding: 16px 20px 12px;
+          border-bottom: 1px solid #eef2f7;
+        }
+        .api-settings-head h3 { margin: 0; font-size: 16px; font-weight: 600; color: #111827; }
+        .api-settings-head .sub { font-size: 12px; color: #94a3b8; margin-top: 2px; }
+        .api-settings-close {
+          width: 28px; height: 28px; border: none; border-radius: 7px;
+          background: #f3f6fa; color: #64748b; font-size: 16px; line-height: 1;
+          cursor: pointer; transition: background .15s, color .15s;
+        }
+        .api-settings-close:hover { background: #e8eef5; color: #111827; }
+        .api-settings-body { padding: 16px 20px; overflow-y: auto; }
+        .api-settings-section + .api-settings-section { margin-top: 18px; }
+        .api-settings-section-title {
+          display: flex; align-items: center; gap: 7px;
+          font-size: 13px; font-weight: 600; color: #1565c0; margin-bottom: 4px;
+        }
+        .api-settings-section-title::before {
+          content: ""; width: 3px; height: 13px; border-radius: 2px; background: #2196F3;
+        }
+        .api-settings-hint { font-size: 12px; color: #7b8794; line-height: 1.55; margin: 6px 0 10px; }
+        .api-settings-field { margin-bottom: 12px; }
+        .api-settings-field:last-child { margin-bottom: 0; }
+        .api-settings-field label {
+          display: flex; align-items: center; gap: 6px;
+          font-size: 12px; font-weight: 600; color: #334155; margin-bottom: 5px;
+        }
+        .api-settings-field .badge {
+          font-size: 10px; font-weight: 600; padding: 1px 6px;
+          border-radius: 999px; background: #eef2f7; color: #64748b; letter-spacing: .3px;
+        }
+        .api-settings-field input {
+          width: 100%; box-sizing: border-box;
+          padding: 9px 11px;
+          border: 1px solid #d8e0ea; border-radius: 8px;
+          font-size: 13px; color: #0f172a;
+          font-family: ui-monospace, Consolas, "SFMono-Regular", monospace;
+          outline: none; background: #fbfdff;
+          transition: border-color .15s, box-shadow .15s, background .15s;
+        }
+        .api-settings-field input::placeholder { color: #a8b3c1; font-family: inherit; }
+        .api-settings-field input:focus {
+          border-color: #2196F3; background: #fff;
+          box-shadow: 0 0 0 3px rgba(33, 150, 243, .14);
+        }
+        .api-settings-field .key-toggle {
+          margin-left: auto; border: none; background: transparent;
+          color: #64748b; font-size: 11px; cursor: pointer; padding: 0 2px;
+        }
+        .api-settings-field .key-toggle:hover { color: #1565c0; }
+        .api-settings-field textarea:focus { border-color: #2196F3; background: #fff; box-shadow: 0 0 0 3px rgba(33,150,243,.14); }
+        .api-settings-key-status {
+          margin-top: 6px; font-size: 11.5px; line-height: 1.5; color: #7b8794;
+        }
+        .api-settings-key-status[data-state="ok"] { color: #15803d; }
+        .api-settings-key-status[data-state="error"] { color: #b91c1c; }
+        .api-settings-switch-row {
+          display: flex; align-items: center; justify-content: space-between;
+          gap: 10px; padding: 8px 0 0;
+        }
+        .api-settings-switch-label { margin: 0 !important; font-weight: 500 !important; }
+        .api-settings-env {
+          display: flex; align-items: center; flex-wrap: wrap; gap: 7px;
+          margin-bottom: 10px; padding: 7px 10px;
+          border-radius: 8px; font-size: 11.5px; line-height: 1.5;
+          background: #f3f6fa; border: 1px solid #e8eef5; color: #475569;
+        }
+        .api-settings-env .env-dot {
+          width: 7px; height: 7px; border-radius: 50%; background: #94a3b8; flex-shrink: 0;
+        }
+        .api-settings-env-test { background: #f0f7ff; border-color: #dbeafe; color: #1d4ed8; }
+        .api-settings-env-test .env-dot { background: #2196F3; }
+        .api-settings-env-prod { background: #fff8e6; border-color: #f5e0b0; color: #a16207; }
+        .api-settings-env-prod .env-dot { background: #f59e0b; }
+        .api-settings-env .env-note {
+          flex-basis: 100%; color: #7b8794; font-size: 10.5px;
+        }
+        .env-dot { width: 7px; height: 7px; border-radius: 50%; background: #94a3b8; flex-shrink: 0; display: inline-block; }
+        .env-dot.dot-test { background: #2196F3; }
+        .env-dot.dot-prod { background: #f59e0b; }
+        .api-key-group {
+          margin-top: 10px; padding: 10px 12px 6px;
+          border: 1px solid #e8eef5; border-radius: 10px; background: #fbfdff;
+        }
+        .api-key-group-head {
+          display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
+          margin-bottom: 8px; padding-bottom: 7px; border-bottom: 1px dashed #e8eef5;
+        }
+        .api-key-group-title { font-size: 12.5px; font-weight: 600; color: #111827; }
+        .api-key-group-desc { font-size: 11px; color: #94a3b8; font-family: ui-monospace, Consolas, monospace; }
+        .api-key-group .api-settings-field { margin-bottom: 8px; }
+        .api-key-group .api-settings-field label { font-size: 11.5px; }
+        .api-key-textarea {
+          width: 100%; box-sizing: border-box;
+          padding: 8px 10px; border: 1px solid #d8e0ea; border-radius: 8px;
+          font-size: 11px; line-height: 1.45; color: #0f172a; background: #fbfdff;
+          outline: none; resize: vertical; min-height: 64px;
+          font-family: ui-monospace, Consolas, "SFMono-Regular", monospace;
+          transition: border-color .15s, box-shadow .15s, background .15s;
+        }
+        .api-key-pair {
+          display: flex; align-items: center; gap: 7px;
+          margin: 2px 0 6px; font-size: 11px; color: #7b8794;
+        }
+        .api-key-pair .detail-badge { font-size: 10px; }
+        .api-settings-toast.error { background: #dc2626; }
+        .api-settings-tip {
+          display: flex; gap: 8px; align-items: flex-start;
+          margin-top: 12px; padding: 9px 11px;
+          background: #f0f7ff; border: 1px solid #dbeafe; border-radius: 8px;
+          font-size: 11.5px; color: #1d4ed8; line-height: 1.55;
+        }
+        .api-settings-foot {
+          display: flex; align-items: center; justify-content: space-between; gap: 10px;
+          padding: 12px 20px; border-top: 1px solid #eef2f7; background: #fbfdff;
+        }
+        .api-settings-foot .left { font-size: 11px; color: #94a3b8; }
+        .api-settings-foot .btns { display: flex; gap: 8px; }
+        .api-settings-btn {
+          padding: 8px 18px; border-radius: 8px; font-size: 13px; cursor: pointer;
+          border: 1px solid transparent; transition: background .15s, border-color .15s, transform .05s;
+        }
+        .api-settings-btn:active { transform: translateY(1px); }
+        .api-settings-btn.ghost { background: #fff; border-color: #d8e0ea; color: #334155; }
+        .api-settings-btn.ghost:hover { background: #f3f6fa; }
+        .api-settings-btn.primary { background: #2196F3; color: #fff; }
+        .api-settings-btn.primary:hover { background: #1e88e5; }
+        .api-settings-toast {
+          position: fixed; left: 50%; top: 24px; transform: translateX(-50%) translateY(-12px);
+          padding: 9px 16px; border-radius: 8px; font-size: 13px; color: #fff;
+          background: #16a34a; box-shadow: 0 8px 24px rgba(15,23,42,.2);
+          opacity: 0; transition: opacity .2s, transform .2s; z-index: 2147483647;
+        }
+        .api-settings-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+        @media (prefers-color-scheme: dark) {
+          .api-settings-panel { background: #1e293b; box-shadow: 0 20px 60px rgba(0,0,0,.55); }
+          .api-settings-head { border-bottom-color: #334155; }
+          .api-settings-head h3 { color: #e2e8f0; }
+          .api-settings-close { background: #27364a; color: #94a3b8; }
+          .api-settings-close:hover { background: #334155; color: #e2e8f0; }
+          .api-settings-section-title { color: #7dd3fc; }
+          .api-settings-hint { color: #94a3b8; }
+          .api-settings-field label { color: #cbd5e1; }
+          .api-settings-field input { background: #0f172a; border-color: #334155; color: #e2e8f0; }
+          .api-settings-field input:focus { background: #0b1220; }
+          .api-settings-tip { background: #172554; border-color: #1e3a8a; color: #93c5fd; }
+          .api-settings-foot { background: #16233a; border-top-color: #334155; }
+          .api-settings-btn.ghost { background: #27364a; border-color: #3b4a61; color: #cbd5e1; }
+          .api-settings-btn.ghost:hover { background: #334155; }
+        }
+      `;
+      (document.head || document.documentElement).appendChild(style);
+    }
+
+    const overlay = document.createElement("div");
+    overlay.id = "api-monitor-settings-overlay";
+
+    const panel = document.createElement("div");
+    panel.className = "api-settings-panel";
+    panel.setAttribute("role", "dialog");
+    panel.setAttribute("aria-modal", "true");
+
+    // 头部
+    const head = document.createElement("div");
+    head.className = "api-settings-head";
+    const headText = document.createElement("div");
+    const title = document.createElement("h3");
+    title.textContent = "API 监控设置";
+    const sub = document.createElement("div");
+    sub.className = "sub";
+    sub.textContent = "配置监控关键字与生产/测试两套 RSA 密钥";
+    headText.appendChild(title);
+    headText.appendChild(sub);
+    const closeBtn = document.createElement("button");
+    closeBtn.className = "api-settings-close";
+    closeBtn.type = "button";
+    closeBtn.title = "关闭";
+    closeBtn.textContent = "×";
+    closeBtn.onclick = () => overlay.remove();
+    head.appendChild(headText);
+    head.appendChild(closeBtn);
+    panel.appendChild(head);
+
+    const body = document.createElement("div");
+    body.className = "api-settings-body";
+
+    // 监控关键字
+    const kwSection = document.createElement("div");
+    kwSection.className = "api-settings-section";
+    const kwTitle = document.createElement("div");
+    kwTitle.className = "api-settings-section-title";
+    kwTitle.textContent = "监控 URL 关键字";
+    kwSection.appendChild(kwTitle);
+    const kwHint = document.createElement("div");
+    kwHint.className = "api-settings-hint";
+    kwHint.textContent = "多个关键字用英文逗号分隔；URL 包含任一关键字时才会被监控。";
+    kwSection.appendChild(kwHint);
+
+    const kwField = document.createElement("div");
+    kwField.className = "api-settings-field";
+    const kwLab = document.createElement("label");
+    kwLab.textContent = "关键字";
+    const kwBadge = document.createElement("span");
+    kwBadge.className = "badge";
+    kwBadge.textContent = "逗号分隔";
+    kwLab.appendChild(kwBadge);
+    const keywordsInput = document.createElement("input");
+    keywordsInput.type = "text";
+    keywordsInput.placeholder = "例如：has-pss-cw-local, hsa-pss-pw";
+    keywordsInput.value = keywords.join(", ");
+    keywordsInput.spellcheck = false;
+    keywordsInput.autocomplete = "off";
+    kwField.appendChild(kwLab);
+    kwField.appendChild(keywordsInput);
+    kwSection.appendChild(kwField);
+    body.appendChild(kwSection);
+
+    // 解密参数：生产 / 测试两套密钥（各含私钥 + 公钥）
+    const decSection = document.createElement("div");
+    decSection.className = "api-settings-section";
+    const decTitle = document.createElement("div");
+    decTitle.className = "api-settings-section-title";
+    decTitle.textContent = "加解密密钥";
+    decSection.appendChild(decTitle);
+
+    const curEnv = currentCryptoEnv();
+    const curEnvBar = document.createElement("div");
+    curEnvBar.className = "api-settings-env api-settings-env-" + curEnv;
+    curEnvBar.innerHTML =
+      '<span class="env-dot"></span><span>当前站点：<b>' +
+      (curEnv === "prod" ? "生产环境" : "测试环境") +
+      "</b>（" +
+      escapeText(window.location.hostname || "unknown") +
+      "）· 解密时自动匹配可用私钥</span>";
+    decSection.appendChild(curEnvBar);
+
+    const decHint = document.createElement("div");
+    decHint.className = "api-settings-hint";
+    decHint.textContent =
+      "私钥用于解密（解出报文里的会话密钥），公钥用于加密（请求详情里手动加密）。" +
+      "解密时会自动尝试所有已配置的私钥，哪把能解开就用哪把——" +
+      "因此即使测试站部署的是生产密钥，也能正常解密，无需手动切换。";
+    decSection.appendChild(decHint);
+
+    // 通用：密钥输入分组
+    function buildKeyGroup(envKey, title, dotClass, desc) {
+      const group = document.createElement("div");
+      group.className = "api-key-group";
+
+      const groupHead = document.createElement("div");
+      groupHead.className = "api-key-group-head";
+      const dot = document.createElement("span");
+      dot.className = "env-dot " + dotClass;
+      const groupTitle = document.createElement("span");
+      groupTitle.className = "api-key-group-title";
+      groupTitle.textContent = title;
+      const groupDesc = document.createElement("span");
+      groupDesc.className = "api-key-group-desc";
+      groupDesc.textContent = desc;
+      groupHead.appendChild(dot);
+      groupHead.appendChild(groupTitle);
+      groupHead.appendChild(groupDesc);
+      group.appendChild(groupHead);
+
+      const result = { group: group, inputs: {}, status: {} };
+
+      [
+        { key: envKey + "PrivateKey", field: "privateKey", label: "私钥（解密用）", rows: 4, placeholder: "-----BEGIN PRIVATE KEY-----\nMIIEv...\n-----END PRIVATE KEY-----" },
+        { key: envKey + "PublicKey", field: "publicKey", label: "公钥（加密用）", rows: 3, placeholder: "-----BEGIN PUBLIC KEY-----\nMIIBIj...\n-----END PUBLIC KEY-----" },
+      ].forEach((item) => {
+        const field = document.createElement("div");
+        field.className = "api-settings-field";
+
+        const lab = document.createElement("label");
+        lab.textContent = item.label;
+        const badge = document.createElement("span");
+        badge.className = "badge";
+        badge.textContent = "未配置";
+        lab.appendChild(badge);
+
+        const toggle = document.createElement("button");
+        toggle.type = "button";
+        toggle.className = "key-toggle";
+        toggle.textContent = "显示";
+        lab.appendChild(toggle);
+
+        const input = document.createElement("textarea");
+        input.rows = item.rows;
+        input.spellcheck = false;
+        input.autocomplete = "off";
+        input.placeholder = item.placeholder;
+        input.value = cfg[item.key] || "";
+        input.className = "api-key-textarea";
+
+        let masked = true;
+        const applyMask = () => {
+          input.style.color = masked ? "transparent" : "";
+          input.style.textShadow = masked ? "0 0 7px rgba(15,23,42,.55)" : "none";
+          input.style.caretColor = masked ? "#b45309" : "";
+          toggle.textContent = masked ? "显示" : "隐藏";
+        };
+        applyMask();
+        toggle.onclick = () => {
+          masked = !masked;
+          applyMask();
+        };
+
+        const status = document.createElement("div");
+        status.className = "api-settings-key-status";
+
+        const validate = () => {
+          const pem = input.value.trim();
+          if (!pem) {
+            badge.textContent = "未配置";
+            badge.style.background = "#eef2f7";
+            badge.style.color = "#64748b";
+            status.textContent = "";
+            status.dataset.state = "idle";
+            result.status[item.field] = { ok: false, parsed: null, empty: true };
+            return;
+          }
+          try {
+            const parsed =
+              item.field === "privateKey"
+                ? parseRsaPrivateKey(pem)
+                : parsePublicKeyPem(pem);
+            badge.textContent = parsed.bits + " bit";
+            badge.style.background = "#ecfdf3";
+            badge.style.color = "#15803d";
+            status.textContent = "格式有效";
+            status.dataset.state = "ok";
+            result.status[item.field] = { ok: true, parsed: parsed, empty: false };
+          } catch (e) {
+            badge.textContent = "格式错误";
+            badge.style.background = "#fef2f2";
+            badge.style.color = "#b91c1c";
+            status.textContent = e && e.message ? e.message : String(e);
+            status.dataset.state = "error";
+            result.status[item.field] = { ok: false, parsed: null, error: e.message };
+          }
+        };
+
+        input.addEventListener("input", validate);
+        input.addEventListener("focus", () => {
+          input.style.borderColor = "#2196F3";
+          input.style.background = "#fff";
+          input.style.boxShadow = "0 0 0 3px rgba(33,150,243,.14)";
+        });
+        input.addEventListener("blur", () => {
+          input.style.borderColor = "#d8e0ea";
+          input.style.background = "#fbfdff";
+          input.style.boxShadow = "none";
+        });
+
+        field.appendChild(lab);
+        field.appendChild(input);
+        field.appendChild(status);
+        group.appendChild(field);
+        result.inputs[item.field] = input;
+        result.inputs[item.field + "Status"] = status;
+        validate();
+      });
+
+      // 配对校验：私钥模数 vs 公钥
+      const pairRow = document.createElement("div");
+      pairRow.className = "api-key-pair";
+      const pairBadge = document.createElement("span");
+      pairBadge.className = "detail-badge";
+      pairBadge.textContent = "未校验";
+      const pairText = document.createElement("span");
+      pairText.textContent = "私钥与公钥是否配对：";
+      pairRow.appendChild(pairText);
+      pairRow.appendChild(pairBadge);
+      group.appendChild(pairRow);
+
+      result.checkPair = () => {
+        const priv = result.status.privateKey;
+        const pub = result.status.publicKey;
+        if (!priv || !priv.ok || !pub || !pub.ok) {
+          pairBadge.textContent = "需两者都有效";
+          pairBadge.style.background = "#eef2f7";
+          pairBadge.style.color = "#64748b";
+          return;
+        }
+        try {
+          const privMod = bigIntToFixedBytes(priv.parsed.n, priv.parsed.k);
+          const pubMod = bigIntToFixedBytes(
+            rsaPublicKeyModulusFromSpki(pub.parsed.der).n,
+            priv.parsed.k
+          );
+          let same = privMod.length === pubMod.length;
+          if (same) {
+            for (let i = 0; i < privMod.length; i++) {
+              if (privMod[i] !== pubMod[i]) { same = false; break; }
+            }
+          }
+          if (same) {
+            pairBadge.textContent = "匹配";
+            pairBadge.style.background = "#ecfdf3";
+            pairBadge.style.color = "#15803d";
+          } else {
+            pairBadge.textContent = "不匹配";
+            pairBadge.style.background = "#fef2f2";
+            pairBadge.style.color = "#b91c1c";
+          }
+        } catch (e) {
+          pairBadge.textContent = "校验失败";
+          pairBadge.style.background = "#fef2f2";
+          pairBadge.style.color = "#b91c1c";
+        }
+      };
+
+      // 任一输入变化后重新校验配对
+      ["privateKey", "publicKey"].forEach((f) => {
+        result.inputs[f].addEventListener("input", result.checkPair);
+      });
+      result.checkPair();
+
+      return result;
+    }
+
+    const testGroup = buildKeyGroup(
+      "test",
+      "测试环境",
+      "dot-test",
+      "24.x.x.x"
+    );
+    const prodGroup = buildKeyGroup(
+      "prod",
+      "生产环境",
+      "dot-prod",
+      "ybj.shanxi.gov.cn"
+    );
+    decSection.appendChild(testGroup.group);
+    decSection.appendChild(prodGroup.group);
+
+    // 自动解密开关
+    const autoField = document.createElement("div");
+    autoField.className = "api-settings-field api-settings-switch-row";
+    const autoLab = document.createElement("label");
+    autoLab.className = "api-settings-switch-label";
+    autoLab.textContent = "自动解密请求/响应体";
+    const autoSwitch = document.createElement("input");
+    autoSwitch.type = "checkbox";
+    autoSwitch.checked = cfg.autoDecrypt !== false;
+    autoSwitch.style.cssText = "width:16px;height:16px;cursor:pointer;";
+    autoField.appendChild(autoLab);
+    autoField.appendChild(autoSwitch);
+    decSection.appendChild(autoField);
+
+    const tip = document.createElement("div");
+    tip.className = "api-settings-tip";
+    tip.innerHTML =
+      "<span>🔐</span><span>" +
+      "解密需要<b>该请求自己的会话密钥</b>：脚本从请求信封的 encKey 解出，再用于解密对应响应。" +
+      "因此请确保监控在页面发起请求前已开启。私钥只保存在本机。" +
+      "</span>";
+    decSection.appendChild(tip);
+    body.appendChild(decSection);
+    panel.appendChild(body);
+
+    // 底部
+    const foot = document.createElement("div");
+    foot.className = "api-settings-foot";
+    const footLeft = document.createElement("span");
+    footLeft.className = "left";
+    footLeft.textContent = "设置保存在本地，不会上传";
+    const btnWrap = document.createElement("div");
+    btnWrap.className = "btns";
+
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "api-settings-btn ghost";
+    cancelBtn.textContent = "取消";
+    cancelBtn.onclick = () => overlay.remove();
+
+    // 局部 toast（错误提示用，替代 alert）
+    function invalidToast(message) {
+      const toast = document.createElement("div");
+      toast.className = "api-settings-toast error";
+      toast.textContent = message;
+      document.documentElement.appendChild(toast);
+      requestAnimationFrame(() => toast.classList.add("show"));
+      setTimeout(() => {
+        toast.classList.remove("show");
+        setTimeout(() => toast.remove(), 250);
+      }, 2200);
+    }
+
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "button";
+    saveBtn.className = "api-settings-btn primary";
+    saveBtn.textContent = "保存";
+    saveBtn.onclick = () => {
+      const newKeywords = keywordsInput.value
+        .split(",")
+        .map((k) => k.trim())
+        .filter((k) => k.length > 0);
+      if (newKeywords.length === 0) {
+        keywordsInput.focus();
+        return;
+      }
+
+      // 密钥格式非法时不保存，避免“看似配置了却解不开”
+      const groups = [
+        { env: "test", group: testGroup, label: "测试环境" },
+        { env: "prod", group: prodGroup, label: "生产环境" },
+      ];
+      for (let i = 0; i < groups.length; i++) {
+        const g = groups[i];
+        for (const field of ["privateKey", "publicKey"]) {
+          const st = g.group.status[field];
+          if (st && !st.empty && !st.ok) {
+            g.group.inputs[field].focus();
+            invalidToast(g.label + "的" + (field === "privateKey" ? "私钥" : "公钥") + "格式有误，已取消保存");
+            return;
+          }
+        }
+      }
+
+      GM_setValue("apiMonitorKeywords", newKeywords.join(","));
+      monitorKeywords = newKeywords;
+
+      const next = Object.assign({}, getDecryptConfig(), {
+        testPrivateKey: testGroup.inputs.privateKey.value.trim(),
+        testPublicKey: testGroup.inputs.publicKey.value.trim(),
+        prodPrivateKey: prodGroup.inputs.privateKey.value.trim(),
+        prodPublicKey: prodGroup.inputs.publicKey.value.trim(),
+        autoDecrypt: autoSwitch.checked,
+      });
+      saveDecryptConfig(next);
+
+      // 局部 toast 替代 alert，避免打断
+      const toast = document.createElement("div");
+      toast.className = "api-settings-toast";
+      toast.textContent = "设置已保存";
+      document.documentElement.appendChild(toast);
+      requestAnimationFrame(() => toast.classList.add("show"));
+      setTimeout(() => {
+        toast.classList.remove("show");
+        setTimeout(() => toast.remove(), 250);
+      }, 1200);
+      setTimeout(() => overlay.remove(), 260);
+    };
+
+    btnWrap.appendChild(cancelBtn);
+    btnWrap.appendChild(saveBtn);
+    foot.appendChild(footLeft);
+    foot.appendChild(btnWrap);
+    panel.appendChild(foot);
+
+    overlay.appendChild(panel);
+    overlay.addEventListener("click", (e) => {
+      if (e.target === overlay) overlay.remove();
+    });
+    document.addEventListener(
+      "keydown",
+      function onEsc(e) {
+        if (e.key === "Escape") {
+          overlay.remove();
+          document.removeEventListener("keydown", onEsc);
+        }
+      },
+      { once: false }
+    );
+    document.documentElement.appendChild(overlay);
+    setTimeout(() => keywordsInput.focus(), 30);
+  }
+
+  // ========== capture.js ==========
+  // ========== 请求采集辅助（归一化 URL / Header / Body） ==========
+
+  // fetch 的入参可能是 Request 对象；统一取字符串 URL
+  function normalizeRequestUrl(input) {
+    if (typeof input === "string") return input;
+    if (!input) return "";
+    if (input.url) return String(input.url);
+    try {
+      return String(input);
+    } catch (e) {
+      return "";
+    }
+  }
+
+  // Headers 实例 / 数组 / 普通对象 → 普通对象
+  function headersToPlainObject(headers) {
+    const out = {};
+    if (!headers) return out;
+    try {
+      if (typeof headers.forEach === "function" && typeof headers.get === "function") {
+        headers.forEach((value, key) => {
+          out[key] = value;
+        });
+        return out;
+      }
+      if (Array.isArray(headers)) {
+        headers.forEach((pair) => {
+          if (pair && pair.length >= 2) out[String(pair[0])] = String(pair[1]);
+        });
+        return out;
+      }
+      if (typeof headers === "object") {
+        Object.keys(headers).forEach((key) => {
+          const value = headers[key];
+          out[key] = value == null ? "" : String(value);
+        });
+      }
+    } catch (e) {
+      /* 无法读取时返回已采集部分 */
+    }
+    return out;
+  }
+
+  /**
+   * 详情页按需解密：直接从已保存的「请求体信封」现场解出会话密钥，
+   * 再用它解「响应体」。不在采集阶段做，避免异步时序与性能开销。
+   *
+   * 返回 { session, request, response }
+   *   session  — { key, version, timestamp } 或 null（无法解出时）
+   *   request  — 请求体解密结果
+   *   response — 响应体解密结果（依赖 session）
+   */
+
+  // 请求体归一化：FormData/URLSearchParams 转字符串，二进制转描述
+  function normalizeRequestBody(body) {
+    if (body == null) return null;
+    if (typeof body === "string") return body;
+    if (typeof URLSearchParams !== "undefined" && body instanceof URLSearchParams) {
+      return body.toString();
+    }
+    if (typeof FormData !== "undefined" && body instanceof FormData) {
+      const lines = [];
+      body.forEach((value, key) => {
+        if (typeof value === "string") lines.push(key + "=" + encodeURIComponent(value));
+        else lines.push(key + "=" + encodeURIComponent("[File] " + (value && value.name ? value.name : "")));
+      });
+      return lines.join("&");
+    }
+    if (typeof Blob !== "undefined" && body instanceof Blob) {
+      return "[Blob] " + (body.type || "application/octet-stream") + " · " + formatBytesSize(body.size);
+    }
+    if (typeof ArrayBuffer !== "undefined" && (body instanceof ArrayBuffer || ArrayBuffer.isView(body))) {
+      const size = body.byteLength != null ? body.byteLength : body.length;
+      return "[Binary] " + formatBytesSize(size);
+    }
+    if (typeof Document !== "undefined" && body instanceof Document) {
+      return "[Document] " + (body.documentElement && body.documentElement.outerHTML ? body.documentElement.outerHTML.slice(0, 500) : "");
+    }
+    try {
+      return JSON.stringify(body);
+    } catch (e) {
+      return String(body);
+    }
+  }
+
+  // 响应体安全解析：text → JSON；超长截断标记
+  function parseResponseText(text) {
+    const raw = typeof text === "string" ? text : String(text == null ? "" : text);
+    if (!raw) return { truncated: false, value: "" };
+    // 先按原文解析：加密响应必须先拿到完整 JSON 才能解出 encData，
+    // 若先截断会得到不完整字符串，导致“缺会话密钥/无法解密”。
+    try {
+      const parsed = JSON.parse(raw);
+      return { truncated: false, value: parsed };
+    } catch (e) {
+      /* 非 JSON，按文本处理 */
+    }
+    if (raw.length > RESPONSE_BODY_MAX_CHARS) {
+      return {
+        truncated: true,
+        value:
+          raw.slice(0, RESPONSE_BODY_MAX_CHARS) +
+          "\n\n[响应体过大，已截断展示，原文 " +
+          raw.length +
+          " 字符]",
+      };
+    }
+    return { truncated: false, value: raw };
+  }
+
   // 检查URL是否包含任一监控关键字
   function shouldMonitorUrl(url) {
-    if (typeof url !== "string") return false;
+    const target = normalizeRequestUrl(url);
+    if (!target) return false;
     // 如果监控关键字列表为空，获取保存的列表
     if (monitorKeywords.length === 0) {
       getMonitorKeywords();
     }
     // 检查URL是否包含任一监控关键字
-    return monitorKeywords.some((keyword) => url.includes(keyword));
+    return monitorKeywords.some((keyword) => target.includes(keyword));
   }
 
   // 开始监控
@@ -2323,24 +4538,51 @@
     console.log("开始监控API请求");
 
     // 拦截fetch请求
-    window.fetch = function (url, options) {
+    window.fetch = function (input, init) {
       if (!isMonitoring) return originalFetch.apply(this, arguments);
 
-      const shouldMonitor = shouldMonitorUrl(url);
-      if (!shouldMonitor) return originalFetch.apply(this, arguments);
+      const url = normalizeRequestUrl(input);
+      if (!shouldMonitorUrl(url)) return originalFetch.apply(this, arguments);
 
+      // Request 对象与 init 参数合并取值
+      const isRequest = typeof Request !== "undefined" && input instanceof Request;
       const requestInfo = {
         id: Date.now() + Math.random().toString(36).substr(2, 9),
         url: url,
-        method: options?.method || "GET",
+        method: (init && init.method) || (isRequest && input.method) || "GET",
         timestamp: new Date().toLocaleString(),
-        headers: options?.headers || {},
-        requestBody: options?.body || null,
+        headers: headersToPlainObject((init && init.headers) || (isRequest && input.headers)),
+        requestBody: null,
         responseBody: null,
         status: null,
         responseHeaders: null,
         duration: null,
       };
+
+      // 请求体：init.body 优先，其次 Request.clone().text()
+      if (init && init.body != null) {
+        requestInfo.requestBody = normalizeRequestBody(init.body);
+        // 采集阶段不做解密：打开详情时再按需解（避免异步时序问题）
+
+      } else if (isRequest && input.method && input.method.toUpperCase() !== "GET") {
+        try {
+          input
+            .clone()
+            .text()
+            .then((text) => {
+              if (text) {
+                requestInfo.requestBody = text;
+                // 已上屏时补刷详情（保留滚动位置）
+                if (currentlyOpenRequestId === requestInfo.id) {
+                  showRequestDetails(requestInfo, { force: true });
+                }
+              }
+            })
+            .catch(() => {});
+        } catch (e) {
+          /* 无法读取请求体时忽略 */
+        }
+      }
 
       const startTime = performance.now();
 
@@ -2350,31 +4592,22 @@
           requestInfo.status = response.status;
           requestInfo.duration = performance.now() - startTime;
 
-          // 克隆响应以便读取body
-          const clonedResponse = response.clone();
+          // 获取响应头
+          requestInfo.responseHeaders = headersToPlainObject(response.headers);
 
-          // 先 text 再 JSON.parse，避免非 JSON 体先 json() 失败
+          // 克隆响应以便读取 body（先 text 再 JSON.parse，兼容非 JSON）
+          const clonedResponse = response.clone();
           clonedResponse
             .text()
             .then((text) => {
-              try {
-                requestInfo.responseBody = JSON.parse(text);
-              } catch {
-                requestInfo.responseBody = text;
-              }
+              const parsed = parseResponseText(text);
+              requestInfo.responseBody = parsed.value;
               addRequestToList(requestInfo);
             })
             .catch(() => {
               requestInfo.responseBody = "[无法解析响应体]";
               addRequestToList(requestInfo);
             });
-
-          // 获取响应头
-          const headers = {};
-          response.headers.forEach((value, key) => {
-            headers[key] = value;
-          });
-          requestInfo.responseHeaders = headers;
 
           return response;
         })
@@ -2396,7 +4629,7 @@
       if (isMonitoring && shouldMonitorUrl(url)) {
         this._requestInfo = {
           id: Date.now() + Math.random().toString(36).substr(2, 9),
-          url: url,
+          url: normalizeRequestUrl(url),
           method: method,
           timestamp: new Date().toLocaleString(),
           headers: {},
@@ -2408,12 +4641,15 @@
           _startTime: performance.now(),
         };
 
-        // 拦截setRequestHeader
-        const originalSetRequestHeader = this.setRequestHeader;
-        this.setRequestHeader = function (header, value) {
-          this._requestInfo.headers[header] = value;
-          return originalSetRequestHeader.call(this, header, value);
-        };
+        // 拦截 setRequestHeader（每个实例只包裹一次，避免重复 open 时嵌套）
+        if (!this._wrappedSetRequestHeader) {
+          this._wrappedSetRequestHeader = true;
+          const originalSetRequestHeader = this.setRequestHeader;
+          this.setRequestHeader = function (header, value) {
+            if (this._requestInfo) this._requestInfo.headers[header] = value;
+            return originalSetRequestHeader.call(this, header, value);
+          };
+        }
 
         // 旁路采集：addEventListener 不覆盖业务 onload/onerror；_listed 防重入
         const xhr = this;
@@ -2426,11 +4662,13 @@
           if (body !== undefined) {
             xhr._requestInfo.responseBody = body;
           } else {
+            let raw = "";
             try {
-              xhr._requestInfo.responseBody = JSON.parse(xhr.responseText);
-            } catch {
-              xhr._requestInfo.responseBody = xhr.responseText || "";
+              raw = xhr.responseType === "json" ? JSON.stringify(xhr.response) : xhr.responseText || "";
+            } catch (e) {
+              raw = "";
             }
+            xhr._requestInfo.responseBody = parseResponseText(raw || "").value;
           }
           addRequestToList(xhr._requestInfo);
         };
@@ -2477,7 +4715,8 @@
 
     XMLHttpRequest.prototype.send = function (body) {
       if (isMonitoring && this._requestInfo) {
-        this._requestInfo.requestBody = body;
+        this._requestInfo.requestBody = normalizeRequestBody(body);
+        // 采集阶段不做解密：打开详情时再按需解
       }
       return originalXHRSend.apply(this, arguments);
     };
@@ -2499,19 +4738,28 @@
     console.log(`监控已为${getDomainKey()}停止，但控制台日志仍将被捕获`);
   }
 
-  // 序列化历史用于落盘：超长 body 占位，内存 requestHistory 保持完整
+  // ========== list.js ==========
+  // 序列化历史用于落盘：超长 body 截断为前缀 + 标注；内存 requestHistory 保持完整
+  // 注意：截断后仍是字符串，恢复历史时详情页可正常按文本展示
   function serializeHistoryForPersist(history) {
     return history.map((item) => {
       const copy = { ...item };
       const truncate = (val) => {
-        if (typeof val === "string" && val.length > BODY_PERSIST_MAX_CHARS) {
-          return `[已省略，长度 ${val.length}]`;
+        if (typeof val === "string") {
+          if (val.length <= BODY_PERSIST_MAX_CHARS) return val;
+          return (
+            val.slice(0, BODY_PERSIST_MAX_CHARS) +
+            `\n\n[已省略，原始长度 ${val.length} 字符]`
+          );
         }
         if (val && typeof val === "object") {
           try {
             const s = JSON.stringify(val);
             if (s.length > BODY_PERSIST_MAX_CHARS) {
-              return `[已省略，长度 ${s.length}]`;
+              return (
+                s.slice(0, BODY_PERSIST_MAX_CHARS) +
+                `\n\n[已省略，原始长度 ${s.length} 字符]`
+              );
             }
           } catch (e) {}
         }
@@ -2519,6 +4767,11 @@
       };
       copy.requestBody = truncate(copy.requestBody);
       copy.responseBody = truncate(copy.responseBody);
+      // 解密明文随历史一起落盘：重新打开页面后无需会话密钥也能查看明文
+      if (copy.requestBodyPlain != null) copy.requestBodyPlain = truncate(copy.requestBodyPlain);
+      if (copy.responseBodyPlain != null) copy.responseBodyPlain = truncate(copy.responseBodyPlain);
+      // 已省略的条目在恢复后提示
+      copy._persisted = true;
       return copy;
     });
   }
@@ -2572,81 +4825,128 @@
 
   // 构建单个请求列表项 DOM（单行：状态 时间 方法 URL 状态码 耗时）
   function buildRequestListItem(request) {
-    const item = monitorWindow.document.createElement("div");
+    const doc = monitorWindow.document;
+    const item = doc.createElement("div");
     item.className = "api-request-item";
     item.dataset.requestId = String(request.id);
 
-    // 选中高亮优先；否则按状态着色
+    const tone = getStatusTone(request.status);
     if (currentlyOpenRequestId === request.id) {
       item.classList.add("is-selected");
-    } else if (request.status === "ERROR") {
-      item.style.backgroundColor = "#ffebee";
-    } else if (typeof request.status === "number" && request.status >= 400) {
-      item.style.backgroundColor = "#fff8e1";
-    } else if (
-      typeof request.status === "number" &&
-      request.status >= 200 &&
-      request.status < 300
-    ) {
-      item.style.backgroundColor = "#e8f5e9";
+    } else if (tone) {
+      item.classList.add("tone-" + tone);
     }
 
-    const statusIcon = monitorWindow.document.createElement("span");
-    if (request.status === "ERROR") {
-      statusIcon.textContent = "❌";
-      statusIcon.title = "错误";
-    } else if (typeof request.status === "number" && request.status >= 400) {
-      statusIcon.textContent = "⚠️";
-      statusIcon.title = String(request.status);
-    } else if (
-      typeof request.status === "number" &&
-      request.status >= 200 &&
-      request.status < 300
-    ) {
-      statusIcon.textContent = "✅";
-      statusIcon.title = String(request.status);
-    } else {
-      statusIcon.textContent = "⏱️";
-      statusIcon.title = "进行中";
-    }
-    statusIcon.style.flexShrink = "0";
+    // 状态圆点（替代 emoji，视觉更统一）
+    const statusIcon = doc.createElement("span");
+    statusIcon.className = "status-dot" + (tone ? " " + tone : " pending");
+    const statusTitle =
+      request.status == null
+        ? "进行中"
+        : request.status === "ERROR"
+        ? "请求错误"
+        : String(request.status);
+    statusIcon.title = statusTitle;
     item.appendChild(statusIcon);
 
-    const timeColumn = monitorWindow.document.createElement("span");
+    const timeColumn = doc.createElement("span");
     timeColumn.className = "time-column";
-    timeColumn.textContent = request.timestamp;
+    timeColumn.textContent = request.timestamp || "";
     item.appendChild(timeColumn);
 
     const method = String(request.method || "GET").toUpperCase();
-    const methodBadge = monitorWindow.document.createElement("span");
+    const methodBadge = doc.createElement("span");
     methodBadge.className = "method-badge " + method.toLowerCase();
     methodBadge.textContent = method;
     item.appendChild(methodBadge);
 
-    const urlSpan = monitorWindow.document.createElement("span");
+    // 加密接口标记：请求或响应含 encData/encKey 时提示
+    // 解密在打开详情时按需进行，列表只标识「可以解密」，不预先解密
+    const reqEnc = bodyHasEncFields(request.requestBody);
+    const respEnc = bodyHasEncFields(request.responseBody);
+    if (reqEnc || respEnc) {
+      const lock = doc.createElement("span");
+      const decryptable = canDecryptForUrl(request.url);
+      lock.className = "enc-tag" + (decryptable ? " decrypted" : "");
+      lock.textContent = "🔒";
+      lock.title = decryptable
+        ? "含加密字段（打开详情可解密）"
+        : "含加密字段（该环境未配置私钥）";
+      item.appendChild(lock);
+    }
+
+    const urlSpan = doc.createElement("span");
     urlSpan.className = "url-text";
     urlSpan.textContent = getDisplayUrl(request.url);
     urlSpan.title = typeof request.url === "string" ? request.url : "";
     item.appendChild(urlSpan);
 
-    const statusText = monitorWindow.document.createElement("span");
-    statusText.className = "status-text";
-    statusText.textContent = String(request.status || "PENDING");
-    item.appendChild(statusText);
+    // 右侧信息簇：状态码 + 耗时（整体右对齐，长度不挤压 URL）
+    const tail = doc.createElement("span");
+    tail.className = "request-tail";
 
-    // 耗时紧跟 URL/状态后，不推到行末
-    const durationSpan = monitorWindow.document.createElement("span");
-    durationSpan.className = "duration-text";
-    durationSpan.textContent = request.duration
-      ? Math.round(request.duration) + "ms"
-      : "";
-    item.appendChild(durationSpan);
+    const statusText = doc.createElement("span");
+    statusText.className = "status-text" + (tone ? " " + tone : "");
+    statusText.textContent = String(request.status == null ? "···" : request.status);
+    tail.appendChild(statusText);
+
+    if (request.duration) {
+      const durationSpan = doc.createElement("span");
+      durationSpan.className = "duration-text";
+      const ms = Math.round(request.duration);
+      durationSpan.textContent = ms + "ms";
+      if (ms >= 3000) durationSpan.classList.add("slow");
+      else if (ms >= 1000) durationSpan.classList.add("mid");
+      tail.appendChild(durationSpan);
+    } else {
+      const durationSpan = doc.createElement("span");
+      durationSpan.className = "duration-text";
+      durationSpan.textContent = "";
+      tail.appendChild(durationSpan);
+    }
+    item.appendChild(tail);
 
     item.addEventListener("click", () => {
       showRequestDetails(request);
     });
 
     return item;
+  }
+
+  // 更新列表顶部计数（总条数 / 当前展示条数）
+  function updateRequestCounter() {
+    if (!monitorWindow || monitorWindow.closed) return;
+    const counter = monitorWindow.document.getElementById("req-counter");
+    if (!counter) return;
+    const total = requestHistory.length;
+    const shown = Math.min(total, REQUEST_LIST_VIEW_MAX);
+    counter.textContent =
+      total === 0
+        ? "0 条"
+        : shown < total
+        ? `展示 ${shown} / 共 ${total} 条`
+        : `共 ${total} 条`;
+  }
+
+  // 列表空状态
+  function buildEmptyListState(doc) {
+    const wrap = doc.createElement("div");
+    wrap.className = "api-empty-state";
+    const icon = doc.createElement("div");
+    icon.className = "icon";
+    icon.textContent = "🛰️";
+    const title = doc.createElement("div");
+    title.className = "title";
+    title.textContent = "暂无匹配的 API 请求";
+    const desc = doc.createElement("div");
+    desc.className = "desc";
+    desc.textContent =
+      "触发包含监控关键字的请求后会自动出现在这里。当前关键字：" +
+      (monitorKeywords.length ? monitorKeywords.join("、") : "未配置");
+    wrap.appendChild(icon);
+    wrap.appendChild(title);
+    wrap.appendChild(desc);
+    return wrap;
   }
 
   // 更新请求列表 UI：默认全量；{ prependRequest } 增量 prepend
@@ -2664,14 +4964,26 @@
     // 全量路径：清空重建（清空历史、关详情、切换打开项时使用）
     if (options.full !== false && !options.prependRequest) {
       listContainer.innerHTML = "";
-      requestHistory.slice(0, REQUEST_LIST_VIEW_MAX).forEach((request) => {
-        listContainer.appendChild(buildRequestListItem(request));
-      });
+      const rows = requestHistory.slice(0, REQUEST_LIST_VIEW_MAX);
+      if (rows.length === 0) {
+        listContainer.appendChild(
+          buildEmptyListState(monitorWindow.document)
+        );
+      } else {
+        rows.forEach((request) => {
+          listContainer.appendChild(buildRequestListItem(request));
+        });
+      }
+      updateRequestCounter();
       return;
     }
 
     // 增量路径：新项 prepend，超上限删末项
     if (options.prependRequest) {
+      // 首个请求到来时清掉空状态占位
+      if (listContainer.querySelector(".api-empty-state")) {
+        listContainer.innerHTML = "";
+      }
       listContainer.insertBefore(
         buildRequestListItem(options.prependRequest),
         listContainer.firstChild
@@ -2679,6 +4991,7 @@
       while (listContainer.children.length > REQUEST_LIST_VIEW_MAX) {
         listContainer.removeChild(listContainer.lastChild);
       }
+      updateRequestCounter();
     }
   }
 
@@ -2698,9 +5011,12 @@
     return url;
   }
 
+  // ========== detail.js ==========
   // 检测 base64 字符串并创建下载按钮
   function detectBase64AndCreateDownload(data, monitorWindow) {
     if (!data || typeof data !== "object") return null;
+    // 含 encData/encKey 的报文整体按密文处理，不做 Base64 文件识别
+    if (bodyHasEncFields(data)) return null;
 
     const base64Fields = [];
     let fieldsVisited = 0;
@@ -2745,8 +5061,8 @@
 
       if (typeof obj === "string") {
         fieldsVisited++;
-        // 检查路径是否包含 encData 字段
-        if (path.includes(".encData") || path === "encData") {
+        // encData / encKey 视为密文，不做文件识别
+        if (isEncFieldPath(path)) {
           return;
         }
 
@@ -2982,59 +5298,435 @@
     modal.style.display = "block";
   }
 
-  // HTML 转义（详情等不可信字段；优先 textContent 时作兜底）
-  function escapeHtml(str) {
-    return String(str)
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;")
-      .replace(/'/g, "&#39;");
+  // ========== 详情面板渲染组件 ==========
+
+  function formatBytesSize(size) {
+    if (typeof size !== "number" || !isFinite(size) || size < 0) return "-";
+    if (size < 1024) return size + " B";
+    if (size < 1024 * 1024) return (size / 1024).toFixed(1) + " KB";
+    return (size / 1024 / 1024).toFixed(2) + " MB";
   }
 
-  // 详情区：带标签的文本行（不可信 value 仅 textContent）
-  function createDetailFieldRow(doc, label, value) {
-    const div = doc.createElement("div");
-    const strong = doc.createElement("strong");
-    strong.textContent = label;
-    div.appendChild(strong);
-    div.appendChild(doc.createTextNode(" " + String(value ?? "")));
-    return div;
-  }
-
-  // 详情 meta 行内单字段（时间/方法/状态/耗时）
-  function createMetaChip(doc, label, value) {
+  // 详情概要区的信息胶囊（tone: ok | warn | err）
+  function createMetaChip(doc, label, value, tone) {
     const chip = doc.createElement("span");
-    chip.style.cssText =
-      "display:inline-flex;align-items:center;gap:4px;padding:3px 8px;background:#f3f4f6;border-radius:999px;font-size:12px;color:#374151;white-space:nowrap;";
+    chip.className = "meta-chip" + (tone ? " " + tone : "");
     const lab = doc.createElement("span");
-    lab.style.cssText = "color:#6b7280;";
+    lab.className = "lbl";
     lab.textContent = label;
     const val = doc.createElement("span");
-    val.style.cssText = "font-weight:600;color:#111827;";
-    val.textContent = String(value ?? "");
+    val.className = "val";
+    val.textContent = String(value ?? "-");
     chip.appendChild(lab);
     chip.appendChild(val);
     return chip;
   }
 
-  // 递归按 key 首字母排序（对象键排序；数组保序遍历）
-  function sortObjectKeysDeep(value) {
-    if (Array.isArray(value)) {
-      return value.map((item) => sortObjectKeysDeep(item));
+  function getStatusTone(status) {
+    if (status === "ERROR" || status === "TIMEOUT" || status === "ABORT") return "err";
+    if (typeof status === "number") {
+      if (status >= 400) return "err";
+      if (status >= 300) return "warn";
+      if (status >= 200) return "ok";
     }
-    if (value && typeof value === "object") {
-      const sorted = {};
-      Object.keys(value)
-        .sort((a, b) =>
-          a.localeCompare(b, undefined, { sensitivity: "base", numeric: true })
-        )
-        .forEach((key) => {
-          sorted[key] = sortObjectKeysDeep(value[key]);
-        });
-      return sorted;
+    return "";
+  }
+
+  // body 文本化（对象 → JSON 字符串；FormData → k=v 列表）
+  function bodyToText(body) {
+    if (body == null) return "";
+    if (typeof body === "string") return body;
+    if (typeof body === "number" || typeof body === "boolean") return String(body);
+    if (typeof FormData !== "undefined" && body instanceof FormData) {
+      const lines = [];
+      body.forEach((value, key) => {
+        lines.push(key + "=" + (typeof value === "string" ? value : "[File]"));
+      });
+      return lines.join("\n");
     }
-    return value;
+    try {
+      return JSON.stringify(body, null, 2);
+    } catch (e) {
+      return String(body);
+    }
+  }
+
+  // body 分类：json / form / text / binary / empty
+  function classifyBody(body) {
+    const text = bodyToText(body);
+    const trimmed = text.trim();
+    const result = {
+      text: text,
+      trimmed: trimmed,
+      kind: "empty",
+      data: null,
+      byteSize: 0,
+      isForm: false,
+    };
+    if (typeof body === "string") {
+      result.byteSize = body.length;
+    } else if (body != null) {
+      result.byteSize = text.length;
+    }
+    if (!trimmed) return result;
+
+    if (/^(image|audio|video)\//i.test(trimmed) && trimmed.length > 100 && !/\s/.test(trimmed.slice(0, 64))) {
+      result.kind = "binary";
+      return result;
+    }
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      const parsed = tryParseJsonValue(trimmed);
+      if (parsed != null) {
+        result.kind = "json";
+        result.data = parsed;
+        return result;
+      }
+    }
+    if (
+      /^[^=&\s]+=[^&]*(&[^=&\s]+=[^&]*)*$/.test(trimmed) ||
+      (typeof FormData !== "undefined" && body instanceof FormData)
+    ) {
+      result.kind = "form";
+      result.isForm = true;
+      return result;
+    }
+    result.kind = "text";
+    return result;
+  }
+
+  // 解析 form-urlencoded / FormData 文本为二维数组
+  function parseFormEntries(text, body) {
+    const entries = [];
+    if (typeof FormData !== "undefined" && body instanceof FormData) {
+      body.forEach((value, key) => {
+        entries.push([
+          key,
+          typeof value === "string" ? value : "[File] " + (value && value.name ? value.name : ""),
+        ]);
+      });
+      return entries;
+    }
+    const source = String(text || "").trim();
+    if (!source) return entries;
+    source.split("&").forEach((pair) => {
+      if (!pair) return;
+      const idx = pair.indexOf("=");
+      const key = idx === -1 ? pair : pair.slice(0, idx);
+      const rawVal = idx === -1 ? "" : pair.slice(idx + 1);
+      let val = rawVal;
+      try {
+        val = decodeURIComponent(rawVal.replace(/\+/g, " "));
+      } catch (e) {
+        /* 保留原始值 */
+      }
+      let keyText = key;
+      try {
+        keyText = decodeURIComponent(key.replace(/\+/g, " "));
+      } catch (e) {
+        /* 保留原始 key */
+      }
+      entries.push([keyText, val]);
+    });
+    return entries;
+  }
+
+  // ---- JSON 树视图 ----
+  function createJsonTree(doc, value, options) {
+    options = options || {};
+    const root = doc.createElement("div");
+    root.className = "jt-root";
+    let nodeBudget = JSON_VIEW_MAX_NODES;
+
+    const isContainer = (v) => v !== null && typeof v === "object";
+    const typeLabel = (v) =>
+      Array.isArray(v) ? "Array(" + v.length + ")" : "Object{" + Object.keys(v).length + "}";
+
+    // Base64 文件字符串 → 紧凑占位（可点击展开完整内容）
+    function renderBase64Placeholder(v, key) {
+      const span = doc.createElement("span");
+      span.className = "jt-base64";
+      let label = "Base64 文件";
+      try {
+        const m = v.match(/^data:([^;]+);base64,/);
+        if (m) label = "Base64 文件 · " + m[1];
+        else label = "Base64 文件 · " + Math.round(v.length * 0.75 / 1024 * 10) / 10 + "KB";
+      } catch (e) {
+        /* 保底文案 */
+      }
+      if (key) span.title = key;
+      span.textContent = "[" + label + "]";
+      span.style.cursor = "pointer";
+      const full = JSON.stringify(v);
+      span.dataset.expanded = "0";
+      span.addEventListener("click", () => {
+        const expanded = span.dataset.expanded === "1";
+        span.dataset.expanded = expanded ? "0" : "1";
+        span.textContent = expanded ? "[" + label + "]" : full;
+      });
+      return span;
+    }
+
+    function renderPrimitive(v, key) {
+      const span = doc.createElement("span");
+      if (v === null) {
+        span.className = "jt-null";
+        span.textContent = "null";
+      } else if (typeof v === "string") {
+        if (v === "") {
+          span.className = "jt-string-empty";
+          span.textContent = '""';
+        } else if (isEncFieldName(key)) {
+          // encData / encKey 是密文语义字段：只做紧凑展示，绝不标为「Base64 文件」
+          span.className = "jt-enc";
+          const short = v.length > 64 ? v.slice(0, 64) + "…" : v;
+          span.textContent = JSON.stringify(short);
+          span.title =
+            "加密字段（" + v.length + " 字符），点击展开/收起完整密文";
+          span.style.cursor = "pointer";
+          let expanded = false;
+          span.addEventListener("click", (e) => {
+            e.stopPropagation();
+            expanded = !expanded;
+            span.textContent = expanded ? JSON.stringify(v) : JSON.stringify(short);
+          });
+        } else if (looksLikeBase64File(v)) {
+          // 文件类 Base64 不铺开整段，避免淹没有效字段
+          return renderBase64Placeholder(v, key);
+        } else if (v.length > JSON_INLINE_STRING_MAX) {
+          const full = JSON.stringify(v);
+          span.className = "jt-string";
+          span.textContent = JSON.stringify(v.slice(0, JSON_INLINE_STRING_MAX)) + "…";
+          span.title = "共 " + v.length + " 字符，点击展开/收起";
+          span.style.cursor = "pointer";
+          let expanded = false;
+          span.addEventListener("click", () => {
+            expanded = !expanded;
+            span.textContent = expanded ? full : JSON.stringify(v.slice(0, JSON_INLINE_STRING_MAX)) + "…";
+          });
+        } else {
+          span.className = "jt-string";
+          span.textContent = JSON.stringify(v);
+        }
+      } else if (typeof v === "number") {
+        span.className = "jt-number";
+        span.textContent = String(v);
+      } else if (typeof v === "boolean") {
+        span.className = "jt-boolean";
+        span.textContent = String(v);
+      } else {
+        span.className = "jt-null";
+        span.textContent = String(v);
+      }
+      return span;
+    }
+
+    function renderNode(key, val, depth) {
+      const node = doc.createElement("div");
+      node.className = "jt-node";
+      const line = doc.createElement("div");
+      line.className = "jt-line";
+      node.appendChild(line);
+
+      const keySpan = doc.createElement("span");
+      // 数组下标是 number：JSON.stringify(0).slice(1,-1) 会得到空串，必须直接 String()
+      const isIndex = typeof key === "number";
+      if (key !== null && key !== undefined) {
+        keySpan.className = "jt-key";
+        keySpan.textContent = isIndex ? "[" + key + "]" : String(key);
+        line.appendChild(keySpan);
+        const sep = doc.createElement("span");
+        sep.className = "jt-sep";
+        sep.textContent = ": ";
+        line.appendChild(sep);
+      }
+
+      if (!isContainer(val)) {
+        line.appendChild(renderPrimitive(val, key));
+        return node;
+      }
+
+      const entries = Array.isArray(val)
+        ? val.map((item, i) => [i, item])
+        : Object.keys(val).map((k) => [k, val[k]]);
+
+      // 空容器直接内联显示 {} / []，不生成可折叠节点
+      if (entries.length === 0) {
+        const emptyBracket = doc.createElement("span");
+        emptyBracket.className = "jt-bracket";
+        emptyBracket.textContent = Array.isArray(val) ? "[]" : "{}";
+        line.appendChild(emptyBracket);
+        return node;
+      }
+
+      nodeBudget -= 1;
+      const limited = entries.length > JSON_VIEW_MAX_ARRAY_ITEMS;
+      const shown = limited ? entries.slice(0, JSON_VIEW_MAX_ARRAY_ITEMS) : entries;
+
+      line.classList.add("jt-head");
+      const toggle = doc.createElement("span");
+      toggle.className = "jt-toggle";
+      toggle.textContent = "▶";
+      line.appendChild(toggle);
+
+      const open = doc.createElement("span");
+      open.className = "jt-bracket";
+      open.textContent = Array.isArray(val) ? "[" : "{";
+      line.appendChild(open);
+
+      const meta = doc.createElement("span");
+      meta.className = "jt-meta";
+      meta.textContent = typeLabel(val);
+      line.appendChild(meta);
+
+      const collapsedMark = doc.createElement("span");
+      collapsedMark.className = "jt-collapsed-mark";
+      collapsedMark.textContent = Array.isArray(val) ? " … ]" : " … }";
+      line.appendChild(collapsedMark);
+
+      const children = doc.createElement("div");
+      children.className = "jt-children";
+      const closeLine = doc.createElement("div");
+      closeLine.className = "jt-close-line jt-line";
+      const closeBracket = doc.createElement("span");
+      closeBracket.className = "jt-bracket";
+      closeBracket.textContent = Array.isArray(val) ? "]" : "}";
+      closeLine.appendChild(closeBracket);
+
+      shown.forEach(([k, v]) => {
+        if (nodeBudget <= 0) return;
+        children.appendChild(renderNode(k, v, depth + 1));
+      });
+
+      if (limited) {
+        const limitNote = doc.createElement("div");
+        limitNote.className = "jt-limit";
+        limitNote.textContent =
+          "仅展示前 " + JSON_VIEW_MAX_ARRAY_ITEMS + " 项，共 " + entries.length + " 项";
+        children.appendChild(limitNote);
+      }
+
+      node.appendChild(children);
+      node.appendChild(closeLine);
+
+      // 默认展开浅层，深层折叠；只用点击切换，避免与字符串展开冲突
+      if (depth <= JSON_VIEW_COLLAPSE_DEPTH) node.classList.add("is-open");
+      line.addEventListener("click", () => {
+        node.classList.toggle("is-open");
+      });
+
+      if (nodeBudget <= 0) {
+        const truncated = doc.createElement("div");
+        truncated.className = "jt-limit";
+        truncated.textContent = "对象过大，已截断展示（复制原文可获取完整内容）";
+        children.appendChild(truncated);
+      }
+      return node;
+    }
+
+    root.appendChild(renderNode(options.rootKey != null ? options.rootKey : null, value, 0));
+    return root;
+  }
+
+  // ---- KV（Header）表格 ----
+  function createKeyValuePanel(doc, data, options) {
+    options = options || {};
+    const entries =
+      data && typeof data === "object"
+        ? Object.keys(data).map((k) => [k, data[k]])
+        : [];
+    if (entries.length === 0) {
+      const empty = doc.createElement("div");
+      empty.className = "detail-empty";
+      empty.textContent = options.emptyText || "无内容";
+      return empty;
+    }
+    const table = doc.createElement("table");
+    table.className = "detail-form-table";
+    const thead = doc.createElement("thead");
+    const hr = doc.createElement("tr");
+    ["名称", "值"].forEach((t) => {
+      const th = doc.createElement("th");
+      th.textContent = t;
+      hr.appendChild(th);
+    });
+    thead.appendChild(hr);
+    table.appendChild(thead);
+
+    const tbody = doc.createElement("tbody");
+    entries.forEach(([key, value]) => {
+      const tr = doc.createElement("tr");
+      const kd = doc.createElement("td");
+      kd.className = "form-key";
+      kd.textContent = key;
+      const vd = doc.createElement("td");
+      vd.className = "form-val";
+      const text = typeof value === "string" ? value : bodyToText(value);
+      vd.textContent = text;
+      const copy = doc.createElement("button");
+      copy.className = "form-copy-btn";
+      copy.textContent = "复制";
+      copy.title = "复制该项";
+      copy.addEventListener("click", () => {
+        if (monitorWindow && !monitorWindow.closed && monitorWindow.window.copyToClipboard) {
+          monitorWindow.window.copyToClipboard(text);
+        }
+      });
+      vd.appendChild(copy);
+      tr.appendChild(kd);
+      tr.appendChild(vd);
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    return table;
+  }
+
+  // ---- 表单（form-urlencoded / FormData）表格 ----
+  // entries 传入（解密后）时优先使用，否则从 text/body 解析
+  function createFormPanel(doc, text, body, entries) {
+    entries = entries || parseFormEntries(text, body);
+    if (entries.length === 0) {
+      const empty = doc.createElement("div");
+      empty.className = "detail-empty";
+      empty.textContent = "无表单字段";
+      return empty;
+    }
+    const table = doc.createElement("table");
+    table.className = "detail-form-table";
+    const thead = doc.createElement("thead");
+    const hr = doc.createElement("tr");
+    ["字段", "值"].forEach((t) => {
+      const th = doc.createElement("th");
+      th.textContent = t;
+      hr.appendChild(th);
+    });
+    thead.appendChild(hr);
+    table.appendChild(thead);
+    const tbody = doc.createElement("tbody");
+    entries.forEach(([key, value]) => {
+      const tr = doc.createElement("tr");
+      const kd = doc.createElement("td");
+      kd.className = "form-key";
+      kd.textContent = key;
+      const vd = doc.createElement("td");
+      vd.className = "form-val";
+      const isEnc = isEncFieldName(key);
+      vd.textContent = value;
+      if (isEnc) vd.style.color = "#b45309";
+      const copy = doc.createElement("button");
+      copy.className = "form-copy-btn";
+      copy.textContent = "复制";
+      copy.addEventListener("click", () => {
+        if (monitorWindow && !monitorWindow.closed && monitorWindow.window.copyToClipboard) {
+          monitorWindow.window.copyToClipboard(value);
+        }
+      });
+      vd.appendChild(copy);
+      tr.appendChild(kd);
+      tr.appendChild(vd);
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    return table;
   }
 
   // 尝试将正文解析为 JSON 对象（成功返回 object/array，失败返回 null）
@@ -3052,245 +5744,450 @@
     }
   }
 
-  // 详情区：标题 + 复制/解密/JSON美化 + <pre>
-  // options.collapsed === true 时默认折叠正文
-  // options.decryptSource 为 extractEncPayload 结果时显示解密按钮
-  // options.enableBeautify === true 时显示 JSON 美化按钮（格式化 + key 排序）
-  function createDetailPreSection(doc, title, content, options) {
+  // 监控窗口内的提示（优先复用 showMessage，退化到 alert）
+  function appToast(message, type) {
+    try {
+      if (monitorWindow && !monitorWindow.closed && monitorWindow.window.showMessage) {
+        monitorWindow.window.showMessage(message, type || "success");
+        return;
+      }
+    } catch (e) {
+      /* 退化到 alert */
+    }
+    window.alert(message);
+  }
+
+  // 监控窗口内的错误提示（可带换行，alert 更醒目）
+  function appAlert(message) {
+    try {
+      if (monitorWindow && !monitorWindow.closed) {
+        monitorWindow.window.alert(message);
+        return;
+      }
+    } catch (e) {
+      /* 退化 */
+    }
+    window.alert(message);
+  }
+
+  // 文本转义（用于必须拼接 HTML 的极少数场景）
+  function escapeText(str) {
+    return String(str == null ? "" : str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  // 生成详情面板的类型/状态徽章
+  function createDetailBadge(doc, text, kind) {
+    const b = doc.createElement("span");
+    b.className = "detail-badge" + (kind ? " " + kind : "");
+    b.textContent = text;
+    return b;
+  }
+
+  function copyTextToMonitor(text) {
+    if (monitorWindow && !monitorWindow.closed && monitorWindow.window.copyToClipboard) {
+      monitorWindow.window.copyToClipboard(String(text == null ? "" : text));
+    }
+  }
+
+  // 详情用：请求体解密结果（取按需解密的结果）
+  function buildRequestBodyDecrypt(request, pair) {
+    if (!bodyHasEncFields(request && request.requestBody)) return { ok: false };
+    if (pair && pair.request) return pair.request;
+    return { ok: false, error: "解密不可用" };
+  }
+
+  // 详情用：响应体解密结果
+  function buildResponseBodyDecrypt(request, pair) {
+    if (!bodyHasEncFields(request && request.responseBody)) return { ok: false };
+    if (pair && pair.response) return pair.response;
+    return { ok: false, error: "解密不可用" };
+  }
+
+  /**
+   * 详情 body 卡片
+   * - JSON 默认树形展示，可切换「原文」
+   * - Form/urlencoded 转表格展示
+   * - 加密报文：显示解密后的明文，可切回原始密文
+   *
+   * options.decrypt = { attempted, ok, plain, error, noSession, unsupported }
+   */
+  function createBodyCard(doc, title, body, options) {
     options = options || {};
-    const collapsedByDefault = !!options.collapsed;
-    const decryptSource = options.decryptSource;
-    const canDecrypt = hasEncPayload(decryptSource);
-    const enableBeautify = !!options.enableBeautify;
-    const section = doc.createElement("div");
-    section.style.marginTop = "12px";
+    const card = doc.createElement("div");
+    card.className = "detail-card";
 
-    const pre = doc.createElement("pre");
-    pre.textContent = content == null ? "" : String(content);
+    const head = doc.createElement("div");
+    head.className = "detail-card-head";
+    const titleEl = doc.createElement("span");
+    titleEl.className = "detail-card-title";
+    titleEl.textContent = title;
+    head.appendChild(titleEl);
 
-    const copyBtn = doc.createElement("button");
-    copyBtn.className = "copy-btn";
-    copyBtn.title = "复制";
-    copyBtn.textContent = "📄";
-    copyBtn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      if (monitorWindow && !monitorWindow.closed && monitorWindow.window.copyToClipboard) {
-        monitorWindow.window.copyToClipboard(pre.textContent);
-      }
-    });
+    const typeBadgeSlot = doc.createElement("span");
+    typeBadgeSlot.className = "detail-badges";
+    head.appendChild(typeBadgeSlot);
 
-    let decryptBtn = null;
-    let showingDecrypted = false;
-    const initialText = pre.textContent;
-    let baseText = initialText; // 当前“未美化”基准（原文或解密后）
-    let beautified = false;
-    let beforeBeautify = null;
+    const actions = doc.createElement("div");
+    actions.className = "detail-card-actions";
+    head.appendChild(actions);
 
-    function setBeautifyUi(active) {
-      beautified = active;
-      if (!beautifyBtn) return;
-      if (active) {
-        beautifyBtn.textContent = "↩";
-        beautifyBtn.title = "还原美化前内容";
-      } else {
-        beautifyBtn.textContent = "{ }";
-        beautifyBtn.title = "JSON 美化（格式化 + 字段首字母排序）";
-      }
-    }
+    const bodyWrap = doc.createElement("div");
+    bodyWrap.className = "detail-card-body";
 
-    let beautifyBtn = null;
-    if (enableBeautify) {
-      beautifyBtn = doc.createElement("button");
-      beautifyBtn.className = "copy-btn";
-      beautifyBtn.title = "JSON 美化（格式化 + 字段首字母排序）";
-      beautifyBtn.textContent = "{ }";
-      beautifyBtn.style.marginLeft = "4px";
-      beautifyBtn.style.width = "auto";
-      beautifyBtn.style.minWidth = "30px";
-      beautifyBtn.style.padding = "2px 6px";
-      beautifyBtn.style.fontSize = "11px";
-      beautifyBtn.style.fontFamily = "ui-monospace,Consolas,monospace";
-      beautifyBtn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        if (beautified) {
-          pre.textContent = beforeBeautify != null ? beforeBeautify : baseText;
-          beforeBeautify = null;
-          setBeautifyUi(false);
-          return;
-        }
-        const parsed = tryParseJsonValue(pre.textContent);
-        if (parsed == null) {
-          alert("当前内容不是有效 JSON，无法美化");
-          return;
-        }
-        beforeBeautify = pre.textContent;
-        const sorted = sortObjectKeysDeep(parsed);
-        pre.textContent = JSON.stringify(sorted, null, 2);
-        setBeautifyUi(true);
-      });
-    }
+    card.appendChild(head);
+    card.appendChild(bodyWrap);
 
-    if (canDecrypt) {
-      decryptBtn = doc.createElement("button");
-      decryptBtn.className = "copy-btn";
-      decryptBtn.title = "解密 encData";
-      decryptBtn.textContent = "🔓";
-      decryptBtn.style.marginLeft = "4px";
-      decryptBtn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        if (showingDecrypted) {
-          pre.textContent = initialText;
-          baseText = initialText;
-          decryptBtn.textContent = "🔓";
-          decryptBtn.title = "解密 encData";
-          showingDecrypted = false;
-          beforeBeautify = null;
-          setBeautifyUi(false);
-          return;
-        }
-        try {
-          applyDecryptConfig(getDecryptConfig());
-          if (!HseEncAndDecUtil.CHNL_ID || !HseEncAndDecUtil.SM4_KEY) {
-            alert("请先通过油猴菜单「设置」填写 CHNL_ID 与 SM4_KEY");
-            return;
-          }
-          const decrypted = HseEncAndDecUtil.decryptResponseMsg(
-            decryptSource.payload
+    const hasEnc = bodyHasEncFields(body);
+    const dec = options.decrypt || null;
+    let decryptedOk = !!(dec && dec.ok);
+
+    // 解密状态徽章（放入徽章组，与类型/体积徽章同组，不挤占操作区）
+    if (hasEnc) {
+      if (decryptedOk) {
+        typeBadgeSlot.appendChild(createDetailBadge(doc, "已解密", "decrypted"));
+        if (options.signer && options.signer.label) {
+          typeBadgeSlot.appendChild(
+            createDetailBadge(doc, options.signer.label, "")
           );
-          const displayObj = formatDecryptedDisplay(decryptSource, decrypted);
-          const decryptedText = JSON.stringify(displayObj, null, 2);
-          pre.textContent = decryptedText;
-          baseText = decryptedText;
-          decryptBtn.textContent = "🔒";
-          decryptBtn.title = "显示原文";
-          showingDecrypted = true;
-          beforeBeautify = null;
-          setBeautifyUi(false);
-        } catch (err) {
-          console.error("解密失败:", err);
-          alert("解密失败: " + (err && err.message ? err.message : String(err)));
         }
-      });
-    }
-
-    // 标题行：标题 + 操作按钮 +（折叠时）右侧展开提示
-    const header = doc.createElement("div");
-    header.style.cssText =
-      "display:flex;align-items:center;gap:6px;margin:12px 0 8px;flex-wrap:wrap;";
-
-    const h4 = doc.createElement("h4");
-    h4.style.cssText = "display:inline-block;margin:0;font-size:13px;";
-    h4.textContent = title;
-    header.appendChild(h4);
-    header.appendChild(copyBtn);
-    if (decryptBtn) header.appendChild(decryptBtn);
-    if (beautifyBtn) header.appendChild(beautifyBtn);
-
-    if (!collapsedByDefault) {
-      section.appendChild(header);
-      section.appendChild(pre);
-      return section;
-    }
-
-    // 折叠：标题后放展开标记，不把三角放最前面
-    header.style.cursor = "pointer";
-    header.title = "点击展开/收起";
-    header.style.userSelect = "none";
-    header.style.padding = "6px 8px";
-    header.style.background = "#f8fafc";
-    header.style.border = "1px solid #eef2f7";
-    header.style.borderRadius = "6px";
-    header.style.marginBottom = "0";
-
-    const toggle = doc.createElement("span");
-    toggle.style.cssText =
-      "margin-left:auto;color:#6b7280;font-size:12px;display:inline-flex;align-items:center;gap:4px;";
-    const toggleText = doc.createElement("span");
-    toggleText.textContent = "展开";
-    const toggleIcon = doc.createElement("span");
-    toggleIcon.textContent = "▾";
-    toggle.appendChild(toggleText);
-    toggle.appendChild(toggleIcon);
-
-    let expanded = false;
-    const sync = () => {
-      pre.style.display = expanded ? "" : "none";
-      toggleText.textContent = expanded ? "收起" : "展开";
-      toggleIcon.textContent = expanded ? "▴" : "▾";
-      header.style.borderBottomLeftRadius = expanded ? "0" : "6px";
-      header.style.borderBottomRightRadius = expanded ? "0" : "6px";
-      pre.style.borderTopLeftRadius = "0";
-      pre.style.borderTopRightRadius = "0";
-      pre.style.marginTop = "0";
-    };
-    sync();
-
-    header.addEventListener("click", (e) => {
-      // 点击操作按钮不触发展开
-      if (e.target.closest && e.target.closest("button")) return;
-      expanded = !expanded;
-      sync();
-    });
-
-    header.appendChild(toggle);
-    section.appendChild(header);
-    section.appendChild(pre);
-    return section;
-  }
-
-  // 是否为加密字段路径（encData 原样展示，不替换为 Base64 占位）
-  function isEncDataPath(path) {
-    if (!path) return false;
-    return (
-      path === "encData" ||
-      path.endsWith(".encData") ||
-      path.includes(".encData.") ||
-      path.includes(".encData[")
-    );
-  }
-
-  // 是否像文件 Base64（排除纯十六进制密文，避免误标 encData 类字段）
-  function looksLikeBase64File(str) {
-    if (typeof str !== "string") return false;
-    if (str.startsWith("data:")) return true;
-    if (str.length <= 100) return false;
-    // 纯 hex 通常是加密载荷，不是可下载文件
-    if (/^[0-9A-Fa-f]+$/.test(str)) return false;
-    return /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(
-      str
-    );
-  }
-
-  // 详情展示用：递归替换文件 Base64 为占位符（请求体/响应体共用）
-  function replaceBase64InDisplayObject(obj, path) {
-    path = path || "";
-    if (typeof obj === "string") {
-      if (isEncDataPath(path)) return obj;
-      if (looksLikeBase64File(obj)) return "[Base64 文件]";
-      return obj;
-    }
-    if (Array.isArray(obj)) {
-      return obj.map((item, index) =>
-        replaceBase64InDisplayObject(
-          item,
-          path ? path + "[" + index + "]" : "[" + index + "]"
-        )
-      );
-    }
-    if (typeof obj === "object" && obj !== null) {
-      const newObj = {};
-      for (const key in obj) {
-        if (!Object.prototype.hasOwnProperty.call(obj, key)) continue;
-        if (key === "encData") {
-          newObj[key] = obj[key];
-          continue;
-        }
-        const newPath = path ? path + "." + key : key;
-        newObj[key] = replaceBase64InDisplayObject(obj[key], newPath);
+      } else if (dec && dec.noSession) {
+        typeBadgeSlot.appendChild(createDetailBadge(doc, "缺少会话密钥", "failed"));
+      } else if (dec && dec.error) {
+        typeBadgeSlot.appendChild(createDetailBadge(doc, "解密失败", "failed"));
+      } else if (!canDecryptForUrl(options.url || window.location.href)) {
+        typeBadgeSlot.appendChild(createDetailBadge(doc, "加密字段 · 未配置私钥", "encrypted"));
+      } else {
+        typeBadgeSlot.appendChild(createDetailBadge(doc, "加密字段", "encrypted"));
       }
-      return newObj;
     }
-    return obj;
+
+    // ========== 三个按钮的状态 ==========
+    // beautified : false = 原文 JSON（美化前）；true = 树形（已美化）
+    // showOriginal : false = 解密后的明文；true = 请求原始 body（密文）
+    let beautified = false;
+    let showOriginal = false;
+
+    // 当前可用的「明文/原文」两种内容
+    // plainBody : 解密结果（无加密字段时就是 body 本身）
+    // rawBody   : 服务端交互的原始 body（含密文）
+    const rawBody = body;
+    const plainBody = decryptedOk ? dec.plain : body;
+    const hasPlain = decryptedOk;
+    // 无法解密时只能看原始密文，此时不进入「明文」状态
+    showOriginal = !hasPlain;
+
+    // 当前用于展示的内容（未美化）
+    function sourceBody() {
+      if (showOriginal) return rawBody;
+      return plainBody;
+    }
+
+    // 当前内容的分类结果
+    function currentClass() {
+      return classifyBody(sourceBody());
+    }
+
+    // 内容转文本（复制 / 原文视图使用）
+    function sourceText() {
+      const cls = currentClass();
+      if (cls.kind === "json") {
+        try {
+          return JSON.stringify(cls.data, null, 2);
+        } catch (e) {
+          return cls.text;
+        }
+      }
+      if (cls.kind === "form") {
+        return parseFormEntries(cls.text, sourceBody())
+          .map(([k, v]) => k + "=" + v)
+          .join("&");
+      }
+      return cls.text;
+    }
+
+    // ---- 按钮 1：美化 / 还原 ----
+    const beautifyBtn = doc.createElement("button");
+    beautifyBtn.className = "detail-btn";
+    beautifyBtn.addEventListener("click", () => {
+      beautified = !beautified;
+      syncButtons();
+      renderBody();
+    });
+    actions.appendChild(beautifyBtn);
+
+    // ---- 按钮 2：解密 / 加密 ----
+    // 仅当 body 含 encData/encKey（或已解密可用）时才显示
+    let cryptBtn = null;
+    if (hasEnc) {
+      cryptBtn = doc.createElement("button");
+      cryptBtn.className = "detail-btn";
+      cryptBtn.addEventListener("click", () => {
+        if (!hasPlain) {
+          appAlert(
+            (dec && dec.error) ||
+              "无法解密：请确认已配置当前环境的私钥，且该请求体是加密信封"
+          );
+          return;
+        }
+        showOriginal = !showOriginal;
+        // 切换内容后，美化状态重置为「原文」
+        beautified = false;
+        syncButtons();
+        renderBody();
+      });
+      actions.appendChild(cryptBtn);
+    }
+
+    // ---- 按钮 3：复制 ----
+    const copyBtn = doc.createElement("button");
+    copyBtn.className = "detail-btn";
+    copyBtn.textContent = "复制";
+    copyBtn.addEventListener("click", () => {
+      copyTextToMonitor(sourceText());
+    });
+    actions.appendChild(copyBtn);
+
+    // 根据状态同步按钮文案/高亮
+    function syncButtons() {
+      const cls = currentClass();
+      const isJson = cls.kind === "json";
+      const isForm = cls.kind === "form";
+
+      // 美化按钮：非 JSON/表单时隐藏（纯文本没有美化意义）
+      const canBeautify = isJson || isForm;
+      beautifyBtn.style.display = canBeautify ? "" : "none";
+      beautifyBtn.textContent = beautified ? "还原" : "美化";
+      beautifyBtn.title = beautified
+        ? "还原为原文 JSON"
+        : "美化为树形视图";
+      beautifyBtn.classList.toggle("is-active", beautified);
+
+      if (cryptBtn) {
+        // 当前显示的是原始 body → 按钮提示「解密」；显示明文 → 按钮提示「加密」
+        const viewingRaw = showOriginal || !hasPlain;
+        cryptBtn.textContent = viewingRaw ? "解密" : "加密";
+        cryptBtn.title = viewingRaw
+          ? "解密当前 body，显示明文"
+          : "显示请求原始 body（密文）";
+        // 「解密」高亮表示当前有明文可看；「加密」不高亮
+        cryptBtn.classList.toggle("is-active", !viewingRaw);
+        cryptBtn.disabled = !hasPlain;
+        if (!hasPlain) cryptBtn.classList.add("is-disabled");
+        else cryptBtn.classList.remove("is-disabled");
+      }
+    }
+
+    // 渲染 body 内容
+    function renderBody() {
+      bodyWrap.innerHTML = "";
+      const cls = currentClass();
+
+      // 徽章
+      typeBadgeSlot.innerHTML = "";
+      const kindMap = {
+        json: ["JSON", "json"],
+        form: ["Form", "form"],
+        text: ["Text", "text"],
+        binary: ["Binary", "binary"],
+        empty: ["空", ""],
+      };
+      const kv = kindMap[cls.kind] || kindMap.text;
+      typeBadgeSlot.appendChild(createDetailBadge(doc, kv[0], kv[1]));
+      if (cls.byteSize > 0) {
+        typeBadgeSlot.appendChild(
+          createDetailBadge(doc, formatBytesSize(cls.byteSize), "")
+        );
+      }
+      if (hasEnc) {
+        if (showOriginal || !hasPlain) {
+          typeBadgeSlot.appendChild(
+            createDetailBadge(doc, "密文", "encrypted")
+          );
+        } else {
+          typeBadgeSlot.appendChild(
+            createDetailBadge(doc, "已解密", "decrypted")
+          );
+          if (options.signer && options.signer.label) {
+            typeBadgeSlot.appendChild(
+              createDetailBadge(doc, options.signer.label, "")
+            );
+          }
+        }
+      }
+
+      if (cls.kind === "empty") {
+        const empty = doc.createElement("div");
+        empty.className = "detail-empty";
+        empty.textContent = options.emptyText || "无内容";
+        bodyWrap.appendChild(empty);
+        return;
+      }
+
+      // 美化后 → 树形 / 表格；未美化 → 原文 JSON
+      if (beautified && cls.kind === "json") {
+        bodyWrap.appendChild(createJsonTree(doc, cls.data));
+      } else if (beautified && cls.kind === "form") {
+        bodyWrap.appendChild(createFormPanel(doc, cls.text, sourceBody(), null));
+      } else {
+        const pre = doc.createElement("pre");
+        pre.textContent = sourceText();
+        bodyWrap.appendChild(pre);
+      }
+
+      // 解密失败原因：无法解密时必须告诉用户为什么，而不是只显示密文
+      if (hasEnc && !hasPlain && dec && dec.error) {
+        const note = doc.createElement("div");
+        note.className = "detail-decrypt-error";
+        note.textContent = "解密未成功：" + dec.error;
+        bodyWrap.appendChild(note);
+      }
+    }
+
+    // 初始化：默认显示「解密后的明文 + 原文 JSON」
+    //   - 能解密 → 显示明文，按钮为「加密」（点击才回到原 body）
+    //   - 不能解密 → 只能显示原始密文，按钮为「解密」（禁用态）
+    // showOriginal 已在上方按 hasPlain 设定
+    beautified = false;
+    syncButtons();
+    renderBody();
+
+    // Base64 文件识别区（含加密字段的报文不做文件识别）
+    if (!hasEnc) {
+      try {
+        const parsed =
+          body && typeof body === "object" ? body : tryParseJsonValue(bodyToText(body));
+        const downloads = detectBase64AndCreateDownload(parsed, monitorWindow);
+        if (downloads) {
+          const wrap = doc.createElement("div");
+          wrap.style.padding = "0 12px 12px";
+          wrap.appendChild(downloads);
+          card.appendChild(wrap);
+        }
+      } catch (e) {
+        console.warn("检测 base64 失败:", e);
+      }
+    }
+
+    return card;
+  }
+
+  // 详情概要卡：URL + 元信息胶囊
+  // decrypted: { request: {ok,plain}, response: {ok,plain} } 用于显示明文体积
+  function buildRequestSummaryCard(doc, request, decrypted) {
+    const card = doc.createElement("div");
+    card.className = "detail-summary";
+
+    const urlRow = doc.createElement("div");
+    urlRow.className = "detail-url-row";
+    const urlText = doc.createElement("div");
+    urlText.className = "detail-url";
+    urlText.textContent = request.url || "-";
+    urlRow.appendChild(urlText);
+
+    const copyUrlBtn = doc.createElement("button");
+    copyUrlBtn.className = "detail-btn";
+    copyUrlBtn.textContent = "复制 URL";
+    copyUrlBtn.addEventListener("click", () => copyTextToMonitor(request.url || ""));
+    urlRow.appendChild(copyUrlBtn);
+    card.appendChild(urlRow);
+
+    const meta = doc.createElement("div");
+    meta.className = "detail-meta-row";
+    meta.appendChild(createMetaChip(doc, "时间", request.timestamp || "-"));
+    meta.appendChild(
+      createMetaChip(doc, "方法", String(request.method || "-").toUpperCase())
+    );
+    meta.appendChild(
+      createMetaChip(
+        doc,
+        "状态",
+        request.status != null ? request.status : "-",
+        getStatusTone(request.status)
+      )
+    );
+    meta.appendChild(
+      createMetaChip(
+        doc,
+        "耗时",
+        request.duration ? Math.round(request.duration) + "ms" : "-"
+      )
+    );
+    // 体量只在有内容时展示，避免 "0 B" 噪声；已解密的展示明文体积
+    const dec = decrypted || {};
+    const reqSize = bodyToText(
+      dec.request && dec.request.ok ? dec.request.plain : request.requestBody
+    ).length;
+    const respSize = bodyToText(
+      dec.response && dec.response.ok ? dec.response.plain : request.responseBody
+    ).length;
+    if (reqSize > 0) {
+      meta.appendChild(createMetaChip(doc, "请求体", formatBytesSize(reqSize)));
+    }
+    if (respSize > 0) {
+      meta.appendChild(createMetaChip(doc, "响应体", formatBytesSize(respSize)));
+    }
+    card.appendChild(meta);
+
+    return card;
+  }
+
+  // 详情标签栏（概览标签之间切换；同一请求内保持）
+  function buildDetailTabs(doc, items, activeId) {
+    const bar = doc.createElement("div");
+    bar.className = "detail-tabbar";
+    const buttons = {};
+    const targetId = activeId || (items[0] && items[0].id);
+    items.forEach((item, index) => {
+      const btn = doc.createElement("button");
+      btn.className = "detail-tab" + (item.id === targetId ? " active" : "");
+      const label = doc.createElement("span");
+      label.textContent = item.label;
+      btn.appendChild(label);
+      if (item.hint) {
+        const hint = doc.createElement("span");
+        hint.className = "tab-count";
+        hint.textContent = item.hint;
+        btn.appendChild(hint);
+      }
+      if (item.dot) {
+        const dot = doc.createElement("span");
+        dot.className = "tab-dot";
+        btn.appendChild(dot);
+      }
+      btn.addEventListener("click", () => {
+        Object.keys(buttons).forEach((id) =>
+          buttons[id].classList.toggle("active", id === item.id)
+        );
+        items.forEach((it) => {
+          if (it.pane) it.pane.classList.toggle("active", it.id === item.id);
+        });
+      });
+      bar.appendChild(btn);
+      buttons[item.id] = btn;
+    });
+    return bar;
+  }
+
+  // 详情 body 内容摘要（Tag / 字段数 / 大小），用于标签提示
+  function describeBody(body) {
+    const cls = classifyBody(body);
+    if (cls.kind === "empty") return { type: "空", hint: "" };
+    if (cls.kind === "json") {
+      const count = Array.isArray(cls.data)
+        ? cls.data.length
+        : Object.keys(cls.data || {}).length;
+      return { type: "JSON", hint: String(count) };
+    }
+    if (cls.kind === "form") {
+      const n = parseFormEntries(cls.text, body).length;
+      return { type: "Form", hint: String(n) };
+    }
+    return { type: "Text", hint: cls.byteSize > 1024 ? formatBytesSize(cls.byteSize) : "" };
   }
 
   // API 列表 ↑/↓ 导航
@@ -3334,7 +6231,10 @@
   }
 
   // 显示请求详情（右侧抽屉，再次点击同一项不关闭）
-  function showRequestDetails(request) {
+  // 布局：固定工具栏 → 概要卡 → 视图标签（请求体/响应体/Header）
+  // options.force === true 时对同一请求也重建内容（异步补全 body 后刷新用）
+  function showRequestDetails(request, options) {
+    options = options || {};
     if (!monitorWindow || monitorWindow.closed) {
       return;
     }
@@ -3343,269 +6243,310 @@
       monitorWindow.document.getElementById("api-detail-panel");
     if (!detailPanel) return;
 
-    // 同一项：保持打开，仅确保抽屉可见并滚动定位
-    if (currentlyOpenRequestId === request.id) {
+    const sameRequest = currentlyOpenRequestId === request.id;
+    // 同一项：默认保持打开，仅确保抽屉可见并滚动定位
+    if (sameRequest && !options.force) {
       openDetailDrawer();
       scrollRequestItemIntoView(request.id);
       return;
     }
 
     currentlyOpenRequestId = request.id;
-    updateRequestList();
+    if (!sameRequest) updateRequestList();
 
     const doc = monitorWindow.document;
 
-    // 基本信息
-    const basicInfo = doc.createElement("div");
+    // 每次重新打开使用最新解密配置
+    applyDecryptConfig(getDecryptConfig());
 
-    const basicTitleRow = doc.createElement("div");
-    basicTitleRow.style.cssText =
-      "display:flex;align-items:center;gap:8px;margin-bottom:8px;";
-    const h3 = doc.createElement("h3");
-    h3.style.cssText = "display:inline-block;margin:0;font-size:14px;";
-    h3.textContent = "基本信息";
-    const basicCopyBtn = doc.createElement("button");
-    basicCopyBtn.className = "copy-btn";
-    basicCopyBtn.title = "复制";
-    basicCopyBtn.textContent = "📄";
-    basicCopyBtn.addEventListener("click", () => {
-      if (monitorWindow && !monitorWindow.closed && monitorWindow.window.copyToClipboard) {
-        monitorWindow.window.copyToClipboard(basicInfo.textContent);
-      }
-    });
-    basicTitleRow.appendChild(h3);
-    basicTitleRow.appendChild(basicCopyBtn);
-    basicInfo.appendChild(basicTitleRow);
+    // ---- 内容准备 ----
+    // 解密结果在采集阶段就已算出（响应解密依赖请求会话密钥），此处直接取用；
+    // 若历史记录/本次采集未算过，则按需补算一次。
+    // 打开详情时才解密（避免采集期的异步时序问题）
+    const pair = decryptPairOnDemand(request);
+    const reqDecrypt = buildRequestBodyDecrypt(request, pair);
+    const respDecrypt = buildResponseBodyDecrypt(request, pair);
+    const reqBodyView = reqDecrypt.ok ? reqDecrypt.plain : request.requestBody;
+    const respBodyView = respDecrypt.ok ? respDecrypt.plain : request.responseBody;
 
-    // 时间 / 方法 / 状态 / 耗时 同一行
-    const metaRow = doc.createElement("div");
-    metaRow.style.cssText =
-      "display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px;";
-    metaRow.appendChild(createMetaChip(doc, "时间", request.timestamp || "-"));
-    metaRow.appendChild(createMetaChip(doc, "方法", request.method || "-"));
-    metaRow.appendChild(
-      createMetaChip(doc, "状态", request.status != null ? request.status : "-")
-    );
-    metaRow.appendChild(
-      createMetaChip(
-        doc,
-        "耗时",
-        request.duration ? Math.round(request.duration) + "ms" : "-"
-      )
-    );
-    basicInfo.appendChild(metaRow);
-    basicInfo.appendChild(createDetailFieldRow(doc, "URL:", request.url));
+    const reqDesc = describeBody(reqBodyView);
+    const respDesc = describeBody(respBodyView);
+    const reqEnc = bodyHasEncFields(request.requestBody);
+    const respEnc = bodyHasEncFields(request.responseBody);
+    const reqHeaders = request.headers || {};
+    const respHeaders = request.responseHeaders || {};
+    const headerCount =
+      Object.keys(reqHeaders).length + Object.keys(respHeaders).length;
 
-    // Header：请求头 + 响应头合并，默认折叠
-    const headerPayload = {
-      Request: request.headers || {},
-      Response: request.responseHeaders || {},
-    };
-    const headersContent = formatObject(headerPayload);
-    const headersSection = createDetailPreSection(doc, "Header", headersContent, {
-      collapsed: true,
-      enableBeautify: true,
-    });
+    // 会话密钥状态（影响响应能否解密）
+    const sessionState = (() => {
+      if (!respEnc) return "";
+      if (respDecrypt.ok) return "";
+      if (respDecrypt.noSession) return "no-session";
+      return "error";
+    })();
 
-    // 请求体（处理 base64 替换；encData / 纯 hex 不替换）
-    let requestBodyContent = formatRequestBody(request.requestBody);
-    let requestData = request.requestBody;
-    if (typeof requestData === "string") {
-      try {
-        requestData = JSON.parse(requestData);
-      } catch (e) {
-        // 如果不是 JSON，就保持原样
-      }
-    }
-    if (requestData && typeof requestData === "object") {
-      const replacedData = replaceBase64InDisplayObject(requestData);
-      requestBodyContent = JSON.stringify(replacedData, null, 2);
+    // 默认标签：响应体有内容时优先（加密接口主要看响应）；
+    // 若两者都有加密字段，也优先响应体；请求体为空则退到响应体/Header
+    let defaultTab = "request";
+    if (respDesc.type !== "空" || reqDesc.type === "空") defaultTab = "response";
+    if (respDesc.type === "空" && reqDesc.type === "空" && headerCount > 0) {
+      defaultTab = "headers";
     }
 
-    const requestBodySection = createDetailPreSection(
-      doc,
-      "请求体",
-      requestBodyContent,
+    // ---- 视图容器 ----
+    const reqPane = doc.createElement("div");
+    reqPane.className = "detail-pane" + (defaultTab === "request" ? " active" : "");
+    reqPane.appendChild(
+      createBodyCard(doc, "请求体", request.requestBody, {
+        emptyText: "该请求没有请求体",
+        decrypt: reqDecrypt,
+        // 实际生效的密钥组（多密钥自动识别）
+        signer: pair.signer,
+        url: request.url,
+        env: guessEnvByUrl(request.url),
+      })
+    );
+
+    const respPane = doc.createElement("div");
+    respPane.className = "detail-pane" + (defaultTab === "response" ? " active" : "");
+    respPane.appendChild(
+      createBodyCard(doc, "响应体", request.responseBody, {
+        emptyText: "该请求没有响应体",
+        decrypt: respDecrypt,
+        url: request.url,
+      })
+    );
+
+    const headerPane = doc.createElement("div");
+    headerPane.className = "detail-pane" + (defaultTab === "headers" ? " active" : "");
+    if (headerCount === 0) {
+      const empty = doc.createElement("div");
+      empty.className = "detail-empty";
+      empty.textContent = "未采集到请求头/响应头";
+      headerPane.appendChild(empty);
+    } else {
+      const reqCard = doc.createElement("div");
+      reqCard.className = "detail-card";
+      const reqHead = doc.createElement("div");
+      reqHead.className = "detail-card-head";
+      const reqTitle = doc.createElement("span");
+      reqTitle.className = "detail-card-title";
+      reqTitle.textContent = "请求头";
+      reqHead.appendChild(reqTitle);
+      reqHead.appendChild(
+        createDetailBadge(doc, String(Object.keys(reqHeaders).length) + " 项", "")
+      );
+      const reqBody = doc.createElement("div");
+      reqBody.className = "detail-card-body";
+      reqBody.appendChild(
+        createKeyValuePanel(doc, reqHeaders, { emptyText: "无请求头" })
+      );
+      reqCard.appendChild(reqHead);
+      reqCard.appendChild(reqBody);
+      headerPane.appendChild(reqCard);
+
+      const respCard = doc.createElement("div");
+      respCard.className = "detail-card";
+      respCard.style.marginTop = "12px";
+      const respHead = doc.createElement("div");
+      respHead.className = "detail-card-head";
+      const respTitle = doc.createElement("span");
+      respTitle.className = "detail-card-title";
+      respTitle.textContent = "响应头";
+      respHead.appendChild(respTitle);
+      respHead.appendChild(
+        createDetailBadge(doc, String(Object.keys(respHeaders).length) + " 项", "")
+      );
+      const respBody = doc.createElement("div");
+      respBody.className = "detail-card-body";
+      respBody.appendChild(
+        createKeyValuePanel(doc, respHeaders, { emptyText: "无响应头" })
+      );
+      respCard.appendChild(respHead);
+      respCard.appendChild(respBody);
+      headerPane.appendChild(respCard);
+    }
+
+    // ---- 标签栏 ----
+    const tabBar = buildDetailTabs(doc, [
       {
-        decryptSource: extractEncPayload(request.requestBody),
-        enableBeautify: true,
-      }
-    );
-
-    // 响应体（处理 base64 替换；encData / 纯 hex 不替换）
-    let responseBodyContent = formatResponseBody(request.responseBody);
-    let responseData = request.responseBody;
-    if (typeof responseData === "string") {
-      try {
-        responseData = JSON.parse(responseData);
-      } catch (e) {
-        // 如果不是 JSON，就保持原样
-      }
-    }
-    if (responseData && typeof responseData === "object") {
-      const replacedData = replaceBase64InDisplayObject(responseData);
-      responseBodyContent = JSON.stringify(replacedData, null, 2);
-    }
-
-    const responseBodySection = createDetailPreSection(
-      doc,
-      "响应体",
-      responseBodyContent,
+        id: "request",
+        label: "请求体",
+        hint: reqDesc.hint,
+        dot: reqEnc,
+        pane: reqPane,
+      },
       {
-        decryptSource: extractEncPayload(request.responseBody),
-        enableBeautify: true,
-      }
-    );
+        id: "response",
+        label: "响应体",
+        hint: respDesc.hint,
+        dot: respEnc,
+        pane: respPane,
+      },
+      {
+        id: "headers",
+        label: "Header",
+        hint: headerCount ? String(headerCount) : "",
+        pane: headerPane,
+      },
+    ], defaultTab);
 
-    // 清空详情内容，保留工具栏与回到顶部按钮
+    const panesWrap = doc.createElement("div");
+    panesWrap.appendChild(reqPane);
+    panesWrap.appendChild(respPane);
+    panesWrap.appendChild(headerPane);
+
+    // ---- 工具栏（保留原有元素引用，避免事件重复绑定） ----
     const detailToolbar = detailPanel.querySelector(".detail-toolbar");
     const closeButton = detailPanel.querySelector("#close-detail-button");
     const backToTopBtn = detailPanel.querySelector("#back-to-top-btn");
-    const toolbarTitle = detailPanel.querySelector(".detail-toolbar-title");
     detailPanel.innerHTML = "";
 
-    let toolbar = detailToolbar;
-    if (!toolbar) {
-      toolbar = doc.createElement("div");
-      toolbar.className = "detail-toolbar";
+    let toolbar = detailToolbar || doc.createElement("div");
+    toolbar.className = "detail-toolbar";
+    toolbar.innerHTML = "";
+
+    const titleWrap = doc.createElement("div");
+    titleWrap.style.cssText = "display:flex;align-items:center;gap:8px;min-width:0;";
+    const titleEl = doc.createElement("span");
+    titleEl.className = "detail-toolbar-title";
+    titleEl.textContent = "请求详情";
+    titleWrap.appendChild(titleEl);
+    const methodTag = doc.createElement("span");
+    const methodUpper = String(request.method || "GET").toUpperCase();
+    methodTag.className = "detail-badge";
+    methodTag.textContent = methodUpper;
+    methodTag.style.background =
+      methodUpper === "GET"
+        ? "#e8f5e9"
+        : methodUpper === "POST"
+        ? "#e3f2fd"
+        : methodUpper === "DELETE"
+        ? "#fdecea"
+        : "#f1f5f9";
+    methodTag.style.color =
+      methodUpper === "GET"
+        ? "#2e7d32"
+        : methodUpper === "POST"
+        ? "#1565c0"
+        : methodUpper === "DELETE"
+        ? "#c62828"
+        : "#374151";
+    titleWrap.appendChild(methodTag);
+    if (request.status != null) {
+      const statusTag = doc.createElement("span");
+      statusTag.className = "detail-badge";
+      const tone = getStatusTone(request.status);
+      statusTag.textContent = String(request.status);
+      statusTag.style.background =
+        tone === "ok" ? "#e8f5e9" : tone === "warn" ? "#fff8e6" : tone === "err" ? "#fdecea" : "#eef2f7";
+      statusTag.style.color =
+        tone === "ok" ? "#2e7d32" : tone === "warn" ? "#a16207" : tone === "err" ? "#c62828" : "#64748b";
+      titleWrap.appendChild(statusTag);
     }
-    if (toolbarTitle && !toolbar.contains(toolbarTitle)) {
-      toolbar.insertBefore(toolbarTitle, toolbar.firstChild);
-    } else if (!toolbar.querySelector(".detail-toolbar-title")) {
-      const titleEl = doc.createElement("span");
-      titleEl.className = "detail-toolbar-title";
-      titleEl.textContent = "请求详情";
-      toolbar.insertBefore(titleEl, toolbar.firstChild);
-    }
-    if (closeButton && !toolbar.contains(closeButton)) {
-      toolbar.appendChild(closeButton);
-    } else if (!closeButton) {
+    toolbar.appendChild(titleWrap);
+
+    const toolbarActions = doc.createElement("div");
+    toolbarActions.className = "detail-toolbar-actions";
+
+    const copyAllBtn = doc.createElement("button");
+    copyAllBtn.className = "detail-btn";
+    copyAllBtn.textContent = "复制详情";
+    const anyDecrypted = reqDecrypt.ok || respDecrypt.ok;
+    copyAllBtn.title = anyDecrypted
+      ? "复制 URL、请求体（明文）、响应体（明文）与 Header"
+      : "复制 URL、请求体、响应体与 Header";
+    copyAllBtn.addEventListener("click", () => {
+      // 已解密的报文优先复制明文
+      const bodyForCopy = (dec, raw) => (dec && dec.ok ? dec.plain : raw);
+      const payload = {
+        url: request.url,
+        method: request.method,
+        status: request.status,
+        duration: request.duration,
+        timestamp: request.timestamp,
+        requestHeaders: request.headers || {},
+        requestBody: bodyForCopy(reqDecrypt, request.requestBody),
+        responseHeaders: request.responseHeaders || {},
+        responseBody: bodyForCopy(respDecrypt, request.responseBody),
+      };
+      let text;
+      try {
+        text = JSON.stringify(payload, null, 2);
+      } catch (e) {
+        text = String(payload);
+      }
+      copyTextToMonitor(text);
+    });
+    toolbarActions.appendChild(copyAllBtn);
+
+    if (!closeButton) {
       const btn = doc.createElement("button");
       btn.id = "close-detail-button";
       btn.className = "btn-close";
       btn.textContent = "关闭";
-      btn.addEventListener("click", () => {
-        closeDetailDrawer();
-      });
-      toolbar.appendChild(btn);
+      btn.addEventListener("click", () => closeDetailDrawer());
+      toolbarActions.appendChild(btn);
+    } else {
+      closeButton.textContent = "关闭";
+      toolbarActions.appendChild(closeButton);
     }
+    toolbar.appendChild(toolbarActions);
+
     detailPanel.appendChild(toolbar);
+    detailPanel.appendChild(
+      buildRequestSummaryCard(doc, request, { request: reqDecrypt, response: respDecrypt })
+    );
+    detailPanel.appendChild(tabBar);
+    detailPanel.appendChild(panesWrap);
+
+    const footnote = doc.createElement("div");
+    footnote.className = "detail-footnote";
+    const hints = [];
+    hints.push("↑/↓ 切换请求，Esc 关闭");
+    if (reqEnc || respEnc) {
+      // 优先级：已解密 > 私钥问题 > 缺会话密钥 > 其它失败
+      const keyProblem =
+        (reqDecrypt.error && /私钥|配对/.test(reqDecrypt.error)) ||
+        (respDecrypt.error && /私钥|配对/.test(respDecrypt.error));
+      if (reqDecrypt.ok || respDecrypt.ok) {
+        hints.push("点「加密」可查看原始密文，点「美化」切换树形视图");
+      } else if (keyProblem) {
+        hints.push("私钥不可用：请在设置中粘贴当前环境对应的 RSA 私钥");
+      } else if (sessionState === "no-session") {
+        hints.push("响应解密需要该请求的会话密钥：请在页面发起请求前开启监控");
+      } else if (sessionState === "error" || reqDecrypt.error || respDecrypt.error) {
+        hints.push("解密未成功，原因见对应标签内的提示");
+      }
+    }
+    footnote.textContent = hints.join(" · ");
+    detailPanel.appendChild(footnote);
+
     if (backToTopBtn) {
       detailPanel.appendChild(backToTopBtn);
     }
 
-    // 添加到详情面板
-    detailPanel.appendChild(basicInfo);
-    detailPanel.appendChild(headersSection);
-    detailPanel.appendChild(requestBodySection);
-
-    // 检测并添加 base64 下载按钮
-    try {
-      let requestDataForB64 = request.requestBody;
-      if (typeof requestDataForB64 === "string") {
-        try {
-          requestDataForB64 = JSON.parse(requestDataForB64);
-        } catch (e) {
-          // 如果不是 JSON，就保持原样
-        }
-      }
-      const base64Downloads = detectBase64AndCreateDownload(
-        requestDataForB64,
-        monitorWindow
-      );
-      if (base64Downloads) {
-        detailPanel.appendChild(base64Downloads);
-      }
-    } catch (e) {
-      console.error("检测 base64 失败:", e);
-    }
-
-    detailPanel.appendChild(responseBodySection);
-
-    // 检测并添加响应体的 base64 下载按钮
-    try {
-      let responseDataForB64 = request.responseBody;
-      if (typeof responseDataForB64 === "string") {
-        try {
-          responseDataForB64 = JSON.parse(responseDataForB64);
-        } catch (e) {
-          // 如果不是 JSON，就保持原样
-        }
-      }
-      const responseBase64Downloads = detectBase64AndCreateDownload(
-        responseDataForB64,
-        monitorWindow
-      );
-      if (responseBase64Downloads) {
-        detailPanel.appendChild(responseBase64Downloads);
-      }
-    } catch (e) {
-      console.error("检测响应体 base64 失败:", e);
-    }
-
-    // 滚动到顶部并打开抽屉
-    detailPanel.scrollTop = 0;
+    // 首次打开滚动到顶部；异步补全刷新时保持当前位置
+    if (!options.force) detailPanel.scrollTop = 0;
     openDetailDrawer();
   }
 
-  // 格式化对象为字符串
-  function formatObject(obj) {
-    if (!obj) return "{}";
-    if (typeof obj === "string") return obj;
-    try {
-      return JSON.stringify(obj, null, 2);
-    } catch {
-      return String(obj);
-    }
+  // 是否像文件 Base64（data URL 或足够长的 base64；纯 hex 视为密文排除）
+  function looksLikeBase64File(str) {
+    if (typeof str !== "string") return false;
+    if (!str) return false;
+    if (/^data:[^;,]+;base64,/i.test(str)) return true;
+    if (str.length < BASE64_MIN_LEN) return false;
+    // 纯十六进制通常是加密载荷（如 encData），不算文件
+    if (/^[0-9A-Fa-f]+$/.test(str)) return false;
+    if (!/^[A-Za-z0-9+/=\s]+$/.test(str)) return false;
+    return /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(
+      str.replace(/\s+/g, "")
+    );
   }
 
-  // 格式化请求体
-  function formatRequestBody(body) {
-    if (!body) return "N/A";
-
-    // 如果是FormData对象
-    if (body instanceof FormData) {
-      let result = "";
-      for (let [key, value] of body.entries()) {
-        result += `${key}: ${value}\n`;
-      }
-      return result || "FormData (empty)";
-    }
-
-    // 如果是字符串，尝试解析为JSON
-    if (typeof body === "string") {
-      try {
-        return JSON.stringify(JSON.parse(body), null, 2);
-      } catch {
-        return body;
-      }
-    }
-
-    // 其他情况
-    return formatObject(body);
-  }
-
-  // 格式化响应体
-  function formatResponseBody(body) {
-    if (!body) return "N/A";
-
-    if (typeof body === "string") {
-      try {
-        // 尝试解析为JSON
-        return JSON.stringify(JSON.parse(body), null, 2);
-      } catch {
-        return body;
-      }
-    }
-
-    try {
-      const jsonStr = JSON.stringify(body, null, 2);
-      return jsonStr;
-    } catch {
-      return String(body);
-    }
-  }
-
+  // ========== main.js ==========
   // 清空历史记录
   function clearHistory() {
     requestHistory = [];
@@ -3621,6 +6562,21 @@
     closeDetailDrawer();
   }
 
+  // 恢复历史记录时做基本清洗：丢弃结构异常的条目，避免渲染报错
+  function sanitizeRestoredHistory(list) {
+    if (!Array.isArray(list)) return [];
+    return list
+      .filter((item) => item && typeof item === "object" && (item.id != null || item.url))
+      .map((item) => {
+        const copy = Object.assign({}, item);
+        if (copy.id == null) copy.id = String(Date.now() + Math.random());
+        if (copy.headers == null) copy.headers = {};
+        if (copy.responseHeaders == null) copy.responseHeaders = {};
+        return copy;
+      })
+      .slice(0, MAX_HISTORY_SIZE);
+  }
+
   // 确保在DOM加载完成后初始化
   function initializeScript() {
     // 获取监控关键字列表
@@ -3630,7 +6586,9 @@
     try {
       const savedHistory = GM_getValue("apiRequestHistory", "[]");
       if (savedHistory) {
-        requestHistory = JSON.parse(savedHistory);
+        requestHistory = sanitizeRestoredHistory(
+          typeof savedHistory === "string" ? JSON.parse(savedHistory) : savedHistory
+        );
         console.log(`已恢复 ${requestHistory.length} 条API请求历史记录`);
       }
     } catch (e) {
@@ -3645,7 +6603,7 @@
 
     // 恢复保存的监控状态
     restoreMonitoringState();
-    // 加载解密参数到 HseEncAndDecUtil
+    // 加载解密配置（解析并缓存私钥）
     applyDecryptConfig(getDecryptConfig());
     // 初始化菜单
     initializeMenu();
