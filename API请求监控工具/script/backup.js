@@ -14,7 +14,8 @@ const fs = require("fs");
 const path = require("path");
 const { execSync } = require("child_process");
 
-const ROOT = __dirname;
+// 脚本位于 script/ 下，项目根目录是其上一级
+const ROOT = path.resolve(__dirname, "..");
 const BACKUP_DIR = path.join(ROOT, "backup");
 const TARGET = path.join(ROOT, "api-monitor.user.js");
 
@@ -31,7 +32,7 @@ function main() {
     try {
       // 取「当前 HEAD 里的旧产物」——CI 检出后、构建前调用
       content = execSync("git show HEAD:\"API请求监控工具/api-monitor.user.js\"", {
-        cwd: path.join(ROOT, ".."),
+        cwd: path.resolve(ROOT, ".."), // 仓库根 = 项目根上一级
         encoding: "utf8",
         maxBuffer: 32 * 1024 * 1024,
         stdio: ["ignore", "pipe", "ignore"],

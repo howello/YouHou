@@ -15,7 +15,8 @@ const fs = require("fs");
 const path = require("path");
 const { execSync } = require("child_process");
 
-const ROOT = __dirname;
+// 脚本位于 script/ 下，项目根目录是其上一级
+const ROOT = path.resolve(__dirname, "..");
 const HEADER = path.join(ROOT, "src", "header.txt");
 
 function parseVersion(raw) {

@@ -1743,7 +1743,8 @@
       <html>
       <head>
         <title>API请求监控工具</title>
-        <style>          *, *::before, *::after { box-sizing: border-box; }
+        <style>
+          *, *::before, *::after { box-sizing: border-box; }
           html, body {
           height: 100%;
           margin: 0;
@@ -2760,7 +2761,8 @@
           background: #f9fafb;
           color: #4b5563;
           font-size: 12px;
-          }</style>
+          }
+        </style>
       </head>
       <body>
         <div class="app-header">

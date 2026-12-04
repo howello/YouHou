@@ -41,7 +41,7 @@ jobs:
 
       # 1) 先备份「上一版产物」（此时 HEAD 还是旧版本）
       - name: 备份 HEAD 中的旧产物
-        run: node backup.js --from-git
+        run: node script/backup.js --from-git
 
       # 2) 仅当「本次提交」真的改了 src/ 时才自增版本号
       #    注意：检出后工作区 == HEAD，与 HEAD 比永远是「无改动」，
@@ -76,15 +76,15 @@ jobs:
       - name: 自增版本号（patch +1）
         id: bump
         if: steps.srcchange.outputs.changed == 'true'
-        run: node bump-version.js
+        run: node script/bump-version.js
 
       # 4) 构建单文件产物
       - name: 构建单文件产物
-        run: node build.js
+        run: node script/build.js
 
       # 5) 校验产物与源码一致
       - name: 校验产物与源码一致
-        run: node build.js --check
+        run: node script/build.js --check
 
       # 注意：下面切回仓库根目录，git 路径都相对根
       - name: 提交产物与备份

@@ -14,7 +14,8 @@ const fs = require("fs");
 const path = require("path");
 const vm = require("vm");
 
-const ROOT = __dirname;
+// 脚本位于 script/ 下，项目根目录是其上一级
+const ROOT = path.resolve(__dirname, "..");
 const SRC = path.join(ROOT, "src");
 const OUT_USER = path.join(ROOT, "api-monitor.user.js");
 const OUT_META = path.join(ROOT, "api-monitor.meta.js");
@@ -47,13 +48,17 @@ function readModule(name) {
   // 把外部 CSS 注入占位符（产物仍是单文件）
   if (code.indexOf(CSS_PLACEHOLDER) !== -1) {
     const cssFile = path.join(SRC, "ui", "styles.css");
-    let css = fs.readFileSync(cssFile, "utf8").replace(/\s+$/, "");
-    // 缩进对齐到模板内的 8 空格，保持产物可读
-    css = css
+    const rawCss = toLf(fs.readFileSync(cssFile, "utf8"));
+    if (!rawCss.trim()) throw new Error("ui/styles.css 为空");
+    // 统一缩进到模板内的 8 空格；首尾各留一个换行，避免挤在 <style> 标签后
+    const css = rawCss
+      .replace(/\s+$/, "")
       .split("\n")
       .map((line) => (line.trim() ? "          " + line.trim() : ""))
       .join("\n");
-    code = code.split(CSS_PLACEHOLDER).join(css);
+    code = code
+      .split(CSS_PLACEHOLDER)
+      .join("\n" + css + "\n        ");
   }
 
   return `\n  // ========== ${name} ==========\n${code}\n`;
