@@ -1,0 +1,14 @@
+{
+  "name": "api-monitor-userscript",
+  "version": "2.12.0",
+  "private": true,
+  "description": "API请求监控工具（油猴脚本）：源码分模块，构建为单文件",
+  "scripts": {
+    "build": "node build.js",
+    "watch": "node build.js --watch",
+    "check": "node build.js --check",
+    "backup": "node backup.js",
+    "backup:git": "node backup.js --from-git",
+    "precommit": "node precommit-check.js"
+  }
+}
