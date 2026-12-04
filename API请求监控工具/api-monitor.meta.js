@@ -14,6 +14,6 @@
 // @noframes
 // @icon         https://ybj.shanxi.gov.cn/ybfw/hallEnter/favicon.ico
 // @license      GPL-3.0-only
-// @downloadURL  https://raw.githubusercontent.com/howello/YouHou/master/API%E8%AF%B7%E6%B1%82%E7%9B%91%E6%8E%A7%E5%B7%A5%E5%85%B7/api-monitor.user.js
-// @updateURL    https://raw.githubusercontent.com/howello/YouHou/master/API%E8%AF%B7%E6%B1%82%E7%9B%91%E6%8E%A7%E5%B7%A5%E5%85%B7/api-monitor.meta.js
+// @downloadURL  https://gh-proxy.org/https://raw.githubusercontent.com/howello/YouHou/master/API%E8%AF%B7%E6%B1%82%E7%9B%91%E6%8E%A7%E5%B7%A5%E5%85%B7/api-monitor.user.js
+// @updateURL    https://gh-proxy.org/https://raw.githubusercontent.com/howello/YouHou/master/API%E8%AF%B7%E6%B1%82%E7%9B%91%E6%8E%A7%E5%B7%A5%E5%85%B7/api-monitor.meta.js
 // ==/UserScript==

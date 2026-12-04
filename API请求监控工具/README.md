@@ -70,6 +70,12 @@
 打开本页面,点击绿色的安装按钮，版本可能不一致，但是位置都是这里。我的是已经安装完成了，所以显示重新安装。
 安装完后，大工告成
 
+> 脚本的 `@downloadURL` / `@updateURL` 走 `https://gh-proxy.org/` 加速前缀，
+> 安装与后续自动更新均通过该代理访问 raw 文件：
+>
+> - 安装/更新：`https://gh-proxy.org/https://raw.githubusercontent.com/howello/YouHou/master/API%E8%AF%B7%E6%B1%82%E7%9B%91%E6%8E%A7%E5%B7%A5%E5%85%B7/api-monitor.user.js`
+> - 版本检查：`https://gh-proxy.org/https://raw.githubusercontent.com/howello/YouHou/master/API%E8%AF%B7%E6%B1%82%E7%9B%91%E6%8E%A7%E5%B7%A5%E5%85%B7/api-monitor.meta.js`
+
 ### 2. 功能说明
 
 #### 2.1 主要功能
@@ -480,6 +486,9 @@ header.txt（==UserScript== 元数据）
 ### 发布与 CI
 
 油猴通过 `@downloadURL` 拉取 raw 文件，所以**产物必须提交进仓库**。
+
+仓库侧仍是标准 raw 地址，脚本头部通过 `https://gh-proxy.org/` 代理前缀访问
+（便于国内网络更新）。若代理不可用，可把 `src/header.txt` 里的两行改回直连 raw。
 
 #### 自动流程（GitHub Actions）
 
