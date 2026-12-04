@@ -41,12 +41,36 @@ jobs:
         with:
           node-version: "20"
 
+      # 1) 先备份「上一版产物」（此时 HEAD 还是旧版本）
       - name: 备份 HEAD 中的旧产物
         run: node backup.js --from-git
 
+      # 2) 仅当 src/ 相对 HEAD 有实际改动时才自增版本号
+      #    避免手动重跑 workflow 时无谓地涨版本
+      - name: 判断源码是否有改动
+        id: srcchange
+        working-directory: ${{ github.workspace }}
+        run: |
+          if git diff --quiet HEAD -- "API请求监控工具/src"; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "· src/ 无改动，跳过版本自增"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "· src/ 有改动，将自增版本号"
+          fi
+
+      # 3) 版本号自增：第二位由人工维护，第三位自动 +1
+      #    基数取「工作区」与「git HEAD」中较大者，防止本地未拉取导致回退
+      - name: 自增版本号（patch +1）
+        id: bump
+        if: steps.srcchange.outputs.changed == 'true'
+        run: node bump-version.js
+
+      # 4) 构建单文件产物
       - name: 构建单文件产物
         run: node build.js
 
+      # 5) 校验产物与源码一致
       - name: 校验产物与源码一致
         run: node build.js --check
 
@@ -60,16 +84,18 @@ jobs:
 
           git add "API请求监控工具/api-monitor.user.js" \
                   "API请求监控工具/api-monitor.meta.js" \
-                  "API请求监控工具/backup"
+                  "API请求监控工具/backup" \
+                  "API请求监控工具/src/header.txt"
 
           if git diff --cached --quiet; then
-            echo "没有产物变化，跳过提交"
+            echo "没有变化，跳过提交"
             echo "changed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           VERSION=$(grep -m1 '@version' "API请求监控工具/api-monitor.user.js" | sed -E 's/.*@version[[:space:]]+//')
           echo "检测到版本：$VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
           git commit -m "chore(userscript): 构建产物 ${VERSION} [skip ci]"
           git push
@@ -81,10 +107,10 @@ jobs:
         run: |
           echo "### 构建结果" >> "$GITHUB_STEP_SUMMARY"
           if [ "${{ steps.commit.outputs.changed }}" = "true" ]; then
-            echo "- ✅ 已提交构建产物与备份" >> "$GITHUB_STEP_SUMMARY"
+            echo "- ✅ 已提交版本：**${{ steps.commit.outputs.version }}**" >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "- ℹ️ 产物无变化，未提交" >> "$GITHUB_STEP_SUMMARY"
+            echo "- ℹ️ 无变化，未提交" >> "$GITHUB_STEP_SUMMARY"
           fi
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "**backup/ 目录**" >> "$GITHUB_STEP_SUMMARY"
-          ls -1 "API请求监控工具/backup" 2>/dev/null | tail -10 >> "$GITHUB_STEP_SUMMARY" || echo "(空)" >> "$GITHUB_STEP_SUMMARY"
+          echo "**backup/ 目录（最近 10 个）**" >> "$GITHUB_STEP_SUMMARY"
+          ls -1t "API请求监控工具/backup" 2>/dev/null | head -10 >> "$GITHUB_STEP_SUMMARY" || echo "(空)" >> "$GITHUB_STEP_SUMMARY"
