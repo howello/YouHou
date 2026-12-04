@@ -27,6 +27,7 @@ const ORDER = [
   "crypto.js",      // 纯 JS 密码学（SHA-256 / AES-GCM / RSA-OAEP / DER）
   "config.js",      // 密钥配置、环境识别、会话与信封
   "crypto-view.js", // 加密字段识别、按需解密
+  "field-crypto.js", // 字段级敏感字段加解密（cw/pw 业务算法）
   "console.js",     // 控制台拦截与日志
   "window.js",      // 状态图标 + 监控窗口 HTML/CSS/事件
   "ui/base.js",     // 详情抽屉开关、标签页、存储面板

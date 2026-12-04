@@ -7,7 +7,7 @@
 > ⚠️ **本脚本仅限自用**。它会在页面加载时拦截网络请求与控制台输出，
 > 数据全部保存在浏览器本地，请勿在公共设备上使用，并定期清理历史记录。
 
-**当前版本**：2.13.0　|　**安装**：见下方「安装」　|　**构建产物**：`api-monitor.user.js`
+**当前版本**：2.14.0　|　**安装**：见下方「安装」　|　**构建产物**：`api-monitor.user.js`
 
 ---
 
@@ -229,13 +229,48 @@
    - 该 Tab 属于手动操作，**不受「自动解密」开关影响**
    - `Ctrl+Enter`：在请求框执行请求解密，在返回框执行返回解密
 
-6. **域名监控配置**：
+6. **敏感字段加密（字段级，cw / pw 业务算法）**：
+   - 业务侧除信封加密外，还会把部分**明文字段**再加密一次。脚本支持在字段旁直接解密
+   - 配置位置：油猴菜单「设置 → 敏感字段加密」
+
+   **单位端 cw**（`AuthAspect` / Hutool `SymmetricCrypto`）
+
+   | 配置项 | 对应 yml | 算法 |
+   |---|---|---|
+   | paramsAesKey | `ggfw.jiaMiBiz.paramsAesKey` | AES-128-ECB/PKCS5，Base64 |
+   | tokenAesKey | `ggfw.jiaMiBiz.tokenAesKey` | 同上，专用于 accessToken / refreshToken |
+
+   - 命中字段（`ggfw.jiaMiBiz.needToEncrypt`）：`ACCESSTOKEN`、`REFRESHTOKEN`、`EMPID`、`EMPNO`
+
+   **个人端 pw**（`GCMAESUtils.encrypt_HutoolAndAes`）
+
+   | 配置项 | 对应 yml | 用途 |
+   |---|---|---|
+   | AES.token.password / salt | `AES.token.*` | token 字段 |
+   | AES.psnNo.password / salt | `AES.psnNo.*` | 人员编号（psnNo） |
+   | AES.certNo.password / salt | `AES.certNo.*` | 证件号码（certNo） |
+
+   - 算法为 AES-128-CBC/PKCS7Padding，key = password、IV = salt，输出 **Hex**
+
+   **使用方式**：
+
+   - 请求体 / 响应体「美化」为树形后，敏感字段值后会显示 **「解密」** 按钮
+   - 点击 → 值就地替换为明文（绿色），按钮变 **「还原」**
+   - 点击「还原」→ 恢复原密文，按钮变回「解密」
+   - **LocalStorage / SessionStorage / Cookie** 面板同样支持：
+     * 顶层键名本身是敏感字段（如 `localStorage.accessToken`）→ 行内显示解密按钮
+     * 对象值（如 `InsuEmpInfo`）展开后，内部字段逐个显示解密按钮
+   - 原文视图（未美化）无法逐字段插入按钮，会提示「检测到 N 个敏感字段，点上方美化」
+
+   > 密钥校验：AES 密钥必须 16 / 24 / 32 字符，CBC 的 salt/IV 必须 16 字符，长度不符会阻止保存。
+
+7. **域名监控配置**：
    - 脚本默认在以下域名下运行：
      * 以24开头的IP地址（24.*）
      * ybj.shanxi.gov.cn/ybfw/*
    - 可以在脚本头部的@include规则中修改适用域名
 
-7. **存储说明**：
+8. **存储说明**：
    - 使用GM_setValue和GM_getValue存储配置和历史记录
    - 最大保存100条请求历史记录
    - 解密后的明文会随历史一起保存，重新打开页面后仍可查看
@@ -264,8 +299,16 @@
 
 ### 4. 更新日志
 
-#### v2.13 (最新版)
-- **新增「加解密工具」Tab**：手动加解密，左右两列「密文输入 → 明文输出」
+#### v2.14 (最新版)
+- **新增「敏感字段加密」**：字段级 AES 解密（cw / pw 业务侧算法）
+  * 单位端 cw：`paramsAesKey` / `tokenAesKey`，AES-128-ECB/PKCS5 + Base64
+  * 个人端 pw：`AES.token` / `AES.psnNo` / `AES.certNo` 的 password + salt，AES-128-CBC/PKCS7 + Hex
+  * 字段命中：`accessToken`、`refreshToken`、`empId`、`empNo`、`certNo`、`psnNo`、`token`
+  * 详情页树形每个敏感字段后加「解密 / 还原」按钮，点击就地替换值
+  * LocalStorage / SessionStorage / Cookie 顶层键与对象内字段同样支持
+  * 按密文形态过滤（Hex / Base64），避免给普通明文误加按钮
+  * 纯 JS 实现 AES-128 的 ECB / CBC（含逆 S 盒），无需 WebCrypto
+- **加解密工具 Tab**：手动加解密，左右两列「密文输入 → 明文输出」
   * **请求列**：请求信封直接解密；明文可加密为信封（结果显示在本列）
   * **返回列**：必须同时提供「请求密文 + 返回密文」才能解密——
     返回复用请求的会话密钥，单独返回体无法还原，缺请求密文时直接提示
@@ -424,6 +467,7 @@ API请求监控工具/
 │   ├── crypto.js         纯 JS 密码学：SHA-256 / AES-256-GCM / RSA-OAEP / DER
 │   ├── config.js         密钥配置、环境识别、会话与信封
 │   ├── crypto-view.js    加密字段识别、按需解密、手动加解密转换
+│   ├── field-crypto.js   字段级敏感字段加解密（cw/pw 业务 AES）
 │   ├── console.js        控制台拦截与日志
 │   ├── window.js         状态图标 + 监控窗口骨架
 │   ├── ui/

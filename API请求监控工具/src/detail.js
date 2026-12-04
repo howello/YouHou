@@ -452,7 +452,64 @@
       return span;
     }
 
+    // 敏感字段（cw/pw 字段级加密）：值后附加「解密 / 还原」按钮
+    // 点击解密 → 值就地替换为明文，按钮变「还原」；点击还原 → 回到原密文
+    function renderFieldValueWithToggle(parent, v, key) {
+      const valueSpan = doc.createElement("span");
+      valueSpan.className = "jt-string jt-field-cipher";
+      valueSpan.textContent = JSON.stringify(v);
+      valueSpan.title = "敏感字段密文（" + v.length + " 字符）";
+      parent.appendChild(valueSpan);
+
+      const btn = doc.createElement("button");
+      btn.type = "button";
+      btn.className = "jt-field-btn";
+      btn.textContent = "解密";
+      btn.title = "解密该敏感字段（" + matchFieldRule(key).label + "）";
+
+      let decrypted = false;
+      let plainText = "";
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (!decrypted) {
+          const r = decryptFieldValue(key, v);
+          if (!r.ok) {
+            btn.textContent = "解密失败";
+            btn.className = "jt-field-btn is-error";
+            btn.title = r.error;
+            appToast(r.error, "error");
+            return;
+          }
+          plainText = r.plain;
+          valueSpan.textContent = JSON.stringify(plainText);
+          valueSpan.className = "jt-string jt-field-plain";
+          valueSpan.title = "已解密（" + r.label + "）";
+          btn.textContent = "还原";
+          btn.className = "jt-field-btn is-plain";
+          btn.title = "还原为原始密文";
+          decrypted = true;
+        } else {
+          valueSpan.textContent = JSON.stringify(v);
+          valueSpan.className = "jt-string jt-field-cipher";
+          valueSpan.title = "敏感字段密文（" + v.length + " 字符）";
+          btn.textContent = "解密";
+          btn.className = "jt-field-btn";
+          btn.title = "解密该敏感字段（" + matchFieldRule(key).label + "）";
+          decrypted = false;
+        }
+      });
+      parent.appendChild(btn);
+    }
+
     function renderPrimitive(v, key) {
+      // 字段级敏感字段：值 + 解密按钮（需要容器同时容纳两者）
+      if (typeof v === "string" && v && isFieldDecryptable(key, v)) {
+        const wrap = doc.createElement("span");
+        wrap.className = "jt-field-wrap";
+        renderFieldValueWithToggle(wrap, v, key);
+        return wrap;
+      }
+
       const span = doc.createElement("span");
       if (v === null) {
         span.className = "jt-null";
@@ -1047,6 +1104,18 @@
         const pre = doc.createElement("pre");
         pre.textContent = sourceText();
         bodyWrap.appendChild(pre);
+
+        // 原文视图无法逐字段插入按钮：提示可切到树形视图按字段解密
+        if (cls.kind === "json") {
+          const fieldCount = countDecryptableFields(cls.data, 0);
+          if (fieldCount > 0) {
+            const hint = doc.createElement("div");
+            hint.className = "detail-field-hint";
+            hint.textContent =
+              "检测到 " + fieldCount + " 个敏感字段，点上方「美化」可逐字段解密";
+            bodyWrap.appendChild(hint);
+          }
+        }
       }
 
       // 解密失败原因：无法解密时必须告诉用户为什么，而不是只显示密文

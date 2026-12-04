@@ -492,6 +492,111 @@
       "</span>";
     decSection.appendChild(tip);
     body.appendChild(decSection);
+
+    // ---- 敏感字段加密（cw / pw 业务侧字段级 AES） ----
+    const fieldSection = document.createElement("div");
+    fieldSection.className = "api-settings-section";
+    const fieldTitle = document.createElement("div");
+    fieldTitle.className = "api-settings-section-title";
+    fieldTitle.textContent = "敏感字段加密";
+    fieldSection.appendChild(fieldTitle);
+
+    const fieldHint = document.createElement("div");
+    fieldHint.className = "api-settings-hint";
+    fieldHint.textContent =
+      "业务侧会把部分明文字段再加密一次（如 EMPNO、证件号、人员编号、AccessToken）。" +
+      "配置后，请求体 / 响应体 / 存储面板中的这些字段旁会出现「解密」按钮。";
+    fieldSection.appendChild(fieldHint);
+
+    // 通用字段输入
+    const fieldInputs = {};
+    function addFieldRow(label, key, placeholder, hintText) {
+      const wrap = document.createElement("div");
+      wrap.className = "api-settings-field";
+      const lab = document.createElement("label");
+      lab.textContent = label;
+      wrap.appendChild(lab);
+      const input = document.createElement("input");
+      input.type = "text";
+      input.placeholder = placeholder || "";
+      input.spellcheck = false;
+      input.autocomplete = "off";
+      input.value = cfg[key] || "";
+      if (hintText) {
+        const h = document.createElement("div");
+        h.className = "api-settings-key-status";
+        h.textContent = hintText;
+        wrap.appendChild(input);
+        wrap.appendChild(h);
+      } else {
+        wrap.appendChild(input);
+      }
+      fieldSection.appendChild(wrap);
+      fieldInputs[key] = input;
+    }
+
+    // cw（单位端）：AES-128-ECB + Base64
+    const cwGroup = document.createElement("div");
+    cwGroup.className = "api-key-group";
+    const cwHead = document.createElement("div");
+    cwHead.className = "api-key-group-head";
+    cwHead.innerHTML =
+      '<span class="env-dot dot-test"></span>' +
+      '<span class="api-key-group-title">单位端 cw · AES-128-ECB</span>' +
+      '<span class="api-key-group-desc">输出 Base64</span>';
+    cwGroup.appendChild(cwHead);
+    fieldSection.appendChild(cwGroup);
+    addFieldRow(
+      "paramsAesKey（出入参）",
+      "cwParamsAesKey",
+      "16 位，如 ggfw.jiaMiBiz.paramsAesKey",
+      "用于 EMPID / EMPNO 等业务字段"
+    );
+    addFieldRow(
+      "tokenAesKey（令牌）",
+      "cwTokenAesKey",
+      "16 位，如 ggfw.jiaMiBiz.tokenAesKey",
+      "用于 ACCESSTOKEN / REFRESHTOKEN"
+    );
+    // 把 cw 的输入挪进分组
+    ["cwParamsAesKey", "cwTokenAesKey"].forEach((k) => {
+      cwGroup.appendChild(fieldInputs[k].parentElement);
+    });
+
+    // pw（个人端）：AES-128-CBC + Hex
+    const pwGroup = document.createElement("div");
+    pwGroup.className = "api-key-group";
+    const pwHead = document.createElement("div");
+    pwHead.className = "api-key-group-head";
+    pwHead.innerHTML =
+      '<span class="env-dot dot-prod"></span>' +
+      '<span class="api-key-group-title">个人端 pw · AES-128-CBC</span>' +
+      '<span class="api-key-group-desc">输出 Hex，key + iv</span>';
+    pwGroup.appendChild(pwHead);
+    fieldSection.appendChild(pwGroup);
+    addFieldRow("AES.token.password", "pwTokenPassword", "16 位");
+    addFieldRow("AES.token.salt（IV）", "pwTokenSalt", "16 位");
+    addFieldRow("AES.psnNo.password", "pwPsnNoPassword", "16 位");
+    addFieldRow("AES.psnNo.salt（IV）", "pwPsnNoSalt", "16 位");
+    addFieldRow("AES.certNo.password", "pwCertNoPassword", "16 位");
+    addFieldRow("AES.certNo.salt（IV）", "pwCertNoSalt", "16 位");
+    ["pwTokenPassword", "pwTokenSalt", "pwPsnNoPassword", "pwPsnNoSalt", "pwCertNoPassword", "pwCertNoSalt"].forEach(
+      (k) => {
+        pwGroup.appendChild(fieldInputs[k].parentElement);
+      }
+    );
+
+    // 出参脱敏字段提示
+    const desensitizeTip = document.createElement("div");
+    desensitizeTip.className = "api-settings-tip";
+    desensitizeTip.innerHTML =
+      "<span>🧩</span><span>" +
+      "字段名匹配：<code>accessToken / refreshToken / empId / empNo</code> 走 cw；" +
+      "<code>certNo / psnNo</code> 走 pw。密钥只保存在本机。" +
+      "</span>";
+    fieldSection.appendChild(desensitizeTip);
+
+    body.appendChild(fieldSection);
     panel.appendChild(body);
 
     // 底部
@@ -556,12 +661,49 @@
       GM_setValue("apiMonitorKeywords", newKeywords.join(","));
       monitorKeywords = newKeywords;
 
+      // 字段级密钥：长度必须为 16 / 24 / 32 字节（AES），否则阻止保存
+      const fieldKeys = [
+        "cwParamsAesKey",
+        "cwTokenAesKey",
+        "pwTokenPassword",
+        "pwTokenSalt",
+        "pwPsnNoPassword",
+        "pwPsnNoSalt",
+        "pwCertNoPassword",
+        "pwCertNoSalt",
+      ];
+      for (let i = 0; i < fieldKeys.length; i++) {
+        const k = fieldKeys[i];
+        const v = fieldInputs[k] ? fieldInputs[k].value.trim() : "";
+        if (!v) continue;
+        if (k.indexOf("Salt") !== -1) {
+          // IV 固定 16 字节（AES-CBC）
+          if (v.length !== 16) {
+            fieldInputs[k].focus();
+            invalidToast("salt / IV 必须为 16 个字符（AES-CBC 固定 16 字节 IV）");
+            return;
+          }
+        } else if ([16, 24, 32].indexOf(v.length) === -1) {
+          fieldInputs[k].focus();
+          invalidToast("AES 密钥长度必须为 16 / 24 / 32 个字符");
+          return;
+        }
+      }
+
       const next = Object.assign({}, getDecryptConfig(), {
         testPrivateKey: testGroup.inputs.privateKey.value.trim(),
         testPublicKey: testGroup.inputs.publicKey.value.trim(),
         prodPrivateKey: prodGroup.inputs.privateKey.value.trim(),
         prodPublicKey: prodGroup.inputs.publicKey.value.trim(),
         autoDecrypt: autoSwitch.checked,
+        cwParamsAesKey: fieldInputs.cwParamsAesKey.value.trim(),
+        cwTokenAesKey: fieldInputs.cwTokenAesKey.value.trim(),
+        pwTokenPassword: fieldInputs.pwTokenPassword.value.trim(),
+        pwTokenSalt: fieldInputs.pwTokenSalt.value.trim(),
+        pwPsnNoPassword: fieldInputs.pwPsnNoPassword.value.trim(),
+        pwPsnNoSalt: fieldInputs.pwPsnNoSalt.value.trim(),
+        pwCertNoPassword: fieldInputs.pwCertNoPassword.value.trim(),
+        pwCertNoSalt: fieldInputs.pwCertNoSalt.value.trim(),
       });
       saveDecryptConfig(next);
 

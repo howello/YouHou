@@ -205,6 +205,48 @@
         pre.textContent = rawText;
         bodyEl.appendChild(pre);
       }
+    } else if (typeof value === "string" && isFieldDecryptable(key, value)) {
+      // 存储项本身就是敏感字段（如 localStorage.accessToken = 密文）
+      const row2 = doc.createElement("div");
+      row2.className = "kv-field-wrap";
+      const valueSpan = doc.createElement("span");
+      valueSpan.className = "jt-string jt-field-cipher";
+      valueSpan.textContent = JSON.stringify(value);
+      row2.appendChild(valueSpan);
+
+      const btn = doc.createElement("button");
+      btn.type = "button";
+      btn.className = "jt-field-btn";
+      btn.textContent = "解密";
+      btn.title = "解密该敏感字段（" + matchFieldRule(key).label + "）";
+      let decrypted = false;
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (!decrypted) {
+          const r = decryptFieldValue(key, value);
+          if (!r.ok) {
+            btn.textContent = "解密失败";
+            btn.className = "jt-field-btn is-error";
+            btn.title = r.error;
+            appToast(r.error, "error");
+            return;
+          }
+          valueSpan.textContent = JSON.stringify(r.plain);
+          valueSpan.className = "jt-string jt-field-plain";
+          valueSpan.title = "已解密（" + r.label + "）";
+          btn.textContent = "还原";
+          btn.className = "jt-field-btn is-plain";
+          decrypted = true;
+        } else {
+          valueSpan.textContent = JSON.stringify(value);
+          valueSpan.className = "jt-string jt-field-cipher";
+          btn.textContent = "解密";
+          btn.className = "jt-field-btn";
+          decrypted = false;
+        }
+      });
+      row2.appendChild(btn);
+      bodyEl.appendChild(row2);
     } else {
       const pre = doc.createElement("pre");
       pre.textContent = rawText || "(空字符串)";

@@ -86,6 +86,15 @@
     0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16,
   ]);
 
+  // AES 逆 S 盒（解密用）
+  const AES_INV_SBOX = (function () {
+    const t = new Uint8Array(256);
+    for (let i = 0; i < 256; i++) {
+      t[AES_SBOX[i]] = i;
+    }
+    return t;
+  })();
+
   function gfMul(a, b) {
     let p = 0;
     let x = a;
@@ -248,6 +257,193 @@
       counter = gcmInc32(counter);
     }
     return out;
+  }
+
+  // ========== AES-128 / ECB / CBC（Hutool SymmetricCrypto 等价实现） ==========
+  // 业务侧字段级加密使用 Hutool：
+  //   new SymmetricCrypto(SymmetricAlgorithm.AES, key.getBytes())
+  //   → AES/ECB/PKCS5Padding，key 为 UTF-8 字节（16 字节即 AES-128），输出 Base64
+  //   new AES("CBC", "PKCS7Padding", key.getBytes(), iv.getBytes())
+  //   → AES/CBC/PKCS7Padding，输出 Hex
+
+  // 通用 AES 块加密：支持 128/192/256 位密钥
+  function aesExpandKey(keyBytes) {
+    if (keyBytes.length === 32) return aesExpandKey256(keyBytes);
+    const Nk = keyBytes.length / 4;
+    if (keyBytes.length !== 16 && keyBytes.length !== 24) {
+      throw new Error("AES 密钥长度必须为 16 / 24 / 32 字节，实际 " + keyBytes.length);
+    }
+    const Nr = Nk + 6;
+    const w = new Uint8Array(16 * (Nr + 1));
+    w.set(keyBytes);
+    let rcon = 1;
+    for (let i = Nk; i < 4 * (Nr + 1); i++) {
+      let t0 = w[(i - 1) * 4];
+      let t1 = w[(i - 1) * 4 + 1];
+      let t2 = w[(i - 1) * 4 + 2];
+      let t3 = w[(i - 1) * 4 + 3];
+      if (i % Nk === 0) {
+        const tmp = t0;
+        t0 = AES_SBOX[t1] ^ rcon;
+        t1 = AES_SBOX[t2];
+        t2 = AES_SBOX[t3];
+        t3 = AES_SBOX[tmp];
+        rcon = ((rcon << 1) ^ (rcon & 0x80 ? 0x1b : 0)) & 0xff;
+      } else if (Nk > 6 && i % Nk === 4) {
+        t0 = AES_SBOX[t0];
+        t1 = AES_SBOX[t1];
+        t2 = AES_SBOX[t2];
+        t3 = AES_SBOX[t3];
+      }
+      w[i * 4] = w[(i - Nk) * 4] ^ t0;
+      w[i * 4 + 1] = w[(i - Nk) * 4 + 1] ^ t1;
+      w[i * 4 + 2] = w[(i - Nk) * 4 + 2] ^ t2;
+      w[i * 4 + 3] = w[(i - Nk) * 4 + 3] ^ t3;
+    }
+    return { w, Nr };
+  }
+
+  function aesDecryptBlock(block, ks) {
+    const st = new Uint8Array(block);
+    const { w, Nr } = ks;
+    for (let i = 0; i < 16; i++) st[i] ^= w[Nr * 16 + i];
+    for (let round = Nr - 1; round >= 0; round--) {
+      // InvShiftRows
+      const t = new Uint8Array(st);
+      st[0] = t[0]; st[1] = t[13]; st[2] = t[10]; st[3] = t[7];
+      st[4] = t[4]; st[5] = t[1]; st[6] = t[14]; st[7] = t[11];
+      st[8] = t[8]; st[9] = t[5]; st[10] = t[2]; st[11] = t[15];
+      st[12] = t[12]; st[13] = t[9]; st[14] = t[6]; st[15] = t[3];
+      // InvSubBytes
+      for (let i = 0; i < 16; i++) st[i] = AES_INV_SBOX[st[i]];
+      // AddRoundKey
+      for (let i = 0; i < 16; i++) st[i] ^= w[round * 16 + i];
+      if (round !== 0) {
+        // InvMixColumns
+        for (let c = 0; c < 4; c++) {
+          const a0 = st[c * 4];
+          const a1 = st[c * 4 + 1];
+          const a2 = st[c * 4 + 2];
+          const a3 = st[c * 4 + 3];
+          st[c * 4] = gfMul(a0, 14) ^ gfMul(a1, 11) ^ gfMul(a2, 13) ^ gfMul(a3, 9);
+          st[c * 4 + 1] = gfMul(a0, 9) ^ gfMul(a1, 14) ^ gfMul(a2, 11) ^ gfMul(a3, 13);
+          st[c * 4 + 2] = gfMul(a0, 13) ^ gfMul(a1, 9) ^ gfMul(a2, 14) ^ gfMul(a3, 11);
+          st[c * 4 + 3] = gfMul(a0, 11) ^ gfMul(a1, 13) ^ gfMul(a2, 9) ^ gfMul(a3, 14);
+        }
+      }
+    }
+    return st;
+  }
+
+  // PKCS7 填充 / 去填充
+  function pkcs7Pad(bytes, blockSize) {
+    blockSize = blockSize || 16;
+    const pad = blockSize - (bytes.length % blockSize);
+    const out = new Uint8Array(bytes.length + pad);
+    out.set(bytes);
+    out.fill(pad, bytes.length);
+    return out;
+  }
+
+  function pkcs7Unpad(bytes, blockSize) {
+    blockSize = blockSize || 16;
+    if (!bytes.length || bytes.length % blockSize !== 0) {
+      throw new Error("密文长度不是分组大小的整数倍");
+    }
+    const pad = bytes[bytes.length - 1];
+    if (pad < 1 || pad > blockSize) throw new Error("PKCS7 填充无效（可能是密钥错误）");
+    for (let i = bytes.length - pad; i < bytes.length; i++) {
+      if (bytes[i] !== pad) throw new Error("PKCS7 填充无效（可能是密钥错误）");
+    }
+    return bytes.subarray(0, bytes.length - pad);
+  }
+
+  // AES-ECB（无 IV），mode: "encrypt" | "decrypt"
+  function aesEcbProcess(keyBytes, dataBytes, mode) {
+    const ks = aesExpandKey(keyBytes);
+    if (mode === "decrypt") {
+      if (dataBytes.length % 16 !== 0) throw new Error("ECB 密文长度必须为 16 的倍数");
+      const out = new Uint8Array(dataBytes.length);
+      for (let off = 0; off < dataBytes.length; off += 16) {
+        out.set(aesDecryptBlock(dataBytes.subarray(off, off + 16), ks), off);
+      }
+      return pkcs7Unpad(out);
+    }
+    const padded = pkcs7Pad(dataBytes);
+    const out = new Uint8Array(padded.length);
+    for (let off = 0; off < padded.length; off += 16) {
+      out.set(aesEncryptBlock(padded.subarray(off, off + 16), ks), off);
+    }
+    return out;
+  }
+
+  // AES-CBC，iv 必须 16 字节
+  function aesCbcProcess(keyBytes, ivBytes, dataBytes, mode) {
+    if (ivBytes.length !== 16) throw new Error("CBC 的 IV 必须 16 字节，实际 " + ivBytes.length);
+    const ks = aesExpandKey(keyBytes);
+    if (mode === "decrypt") {
+      if (dataBytes.length % 16 !== 0) throw new Error("CBC 密文长度必须为 16 的倍数");
+      const out = new Uint8Array(dataBytes.length);
+      let prev = ivBytes;
+      for (let off = 0; off < dataBytes.length; off += 16) {
+        const blk = aesDecryptBlock(dataBytes.subarray(off, off + 16), ks);
+        for (let i = 0; i < 16; i++) out[off + i] = blk[i] ^ prev[i];
+        prev = dataBytes.subarray(off, off + 16);
+      }
+      return pkcs7Unpad(out);
+    }
+    const padded = pkcs7Pad(dataBytes);
+    const out = new Uint8Array(padded.length);
+    let prev = ivBytes;
+    for (let off = 0; off < padded.length; off += 16) {
+      const blk = new Uint8Array(16);
+      for (let i = 0; i < 16; i++) blk[i] = padded[off + i] ^ prev[i];
+      const enc = aesEncryptBlock(blk, ks);
+      out.set(enc, off);
+      prev = enc;
+    }
+    return out;
+  }
+
+  // 字段级加解密：AES-ECB（Hutool SymmetricCrypto 默认，Base64 输出）
+  function aesEcbEncryptBase64(plainText, keyText) {
+    const keyBytes = bytesFromUtf8(keyText);
+    const out = aesEcbProcess(keyBytes, bytesFromUtf8(plainText), "encrypt");
+    return bytesToBase64(out);
+  }
+
+  function aesEcbDecryptBase64(cipherText, keyText) {
+    const keyBytes = bytesFromUtf8(keyText);
+    // Hutool 先尝试按 Base64 解，失败再按 Hex 解
+    let data;
+    try {
+      data = base64ToBytes(String(cipherText || "").trim());
+    } catch (e) {
+      data = hexToBytes(String(cipherText || "").trim());
+    }
+    return bytesToUtf8(aesEcbProcess(keyBytes, data, "decrypt"));
+  }
+
+  // 字段级加解密：AES-CBC（Hutool new AES("CBC","PKCS7Padding",key,iv)，Hex 输出）
+  function aesCbcEncryptHex(plainText, keyText, ivText) {
+    const out = aesCbcProcess(
+      bytesFromUtf8(keyText),
+      bytesFromUtf8(ivText),
+      bytesFromUtf8(plainText),
+      "encrypt"
+    );
+    return bytesToHex(out);
+  }
+
+  function aesCbcDecryptHex(cipherText, keyText, ivText) {
+    return bytesToUtf8(
+      aesCbcProcess(
+        bytesFromUtf8(keyText),
+        bytesFromUtf8(ivText),
+        hexToBytes(String(cipherText || "").trim()),
+        "decrypt"
+      )
+    );
   }
 
   // ---- DER（PKCS#8 / PKCS#1 私钥解析） ----

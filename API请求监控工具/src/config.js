@@ -9,8 +9,31 @@
     // 生产环境（ybj.shanxi.gov.cn）
     prodPrivateKey: "",
     prodPublicKey: "",
-    // 是否自动解密请求/响应体
+    // 是否自动解密请求/响应体（信封级 RSA+AES-GCM）
     autoDecrypt: true,
+
+    // ---- 字段级敏感字段加密（业务侧 AuthAspect / GCMAESUtils） ----
+    // cw（单位端）：AES-128-ECB/PKCS5Padding + Base64，密钥 paramsAesKey
+    //   ggfw.jiaMiBiz.needToEncrypt: ACCESSTOKEN,REFRESHTOKEN,EMPID,EMPNO
+    //   ggfw.jiaMiBiz.paramsAesKey: 出入参 AES 密钥
+    //   ggfw.jiaMiBiz.tokenAesKey : accessToken / refreshToken 专用密钥
+    cwParamsAesKey: "",
+    cwTokenAesKey: "",
+    cwEncFields: "ACCESSTOKEN,REFRESHTOKEN,EMPID,EMPNO",
+
+    // pw（个人端）：AES-128-CBC/PKCS7Padding + Hex，key=password iv=salt
+    //   AES.token  : token 字段
+    //   AES.psnNo  : 人员编号
+    //   AES.certNo : 证件号码
+    pwTokenPassword: "",
+    pwTokenSalt: "",
+    pwPsnNoPassword: "",
+    pwPsnNoSalt: "",
+    pwCertNoPassword: "",
+    pwCertNoSalt: "",
+
+    // 字段解密是否随详情页自动执行（默认关闭，仅手动点按钮）
+    autoDecryptFields: false,
   };
 
   function getDecryptConfig() {

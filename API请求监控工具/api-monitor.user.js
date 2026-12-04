@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         API请求监控工具
 // @namespace    http://howe.com
-// @version      2.13.7
+// @version      2.14.0
 // @author       howe
 // @description  监控网页API请求并在新窗口中显示详细信息
 // @include      *://24.*
@@ -158,6 +158,15 @@
     0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
     0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16,
   ]);
+
+  // AES 逆 S 盒（解密用）
+  const AES_INV_SBOX = (function () {
+    const t = new Uint8Array(256);
+    for (let i = 0; i < 256; i++) {
+      t[AES_SBOX[i]] = i;
+    }
+    return t;
+  })();
 
   function gfMul(a, b) {
     let p = 0;
@@ -321,6 +330,193 @@
       counter = gcmInc32(counter);
     }
     return out;
+  }
+
+  // ========== AES-128 / ECB / CBC（Hutool SymmetricCrypto 等价实现） ==========
+  // 业务侧字段级加密使用 Hutool：
+  //   new SymmetricCrypto(SymmetricAlgorithm.AES, key.getBytes())
+  //   → AES/ECB/PKCS5Padding，key 为 UTF-8 字节（16 字节即 AES-128），输出 Base64
+  //   new AES("CBC", "PKCS7Padding", key.getBytes(), iv.getBytes())
+  //   → AES/CBC/PKCS7Padding，输出 Hex
+
+  // 通用 AES 块加密：支持 128/192/256 位密钥
+  function aesExpandKey(keyBytes) {
+    if (keyBytes.length === 32) return aesExpandKey256(keyBytes);
+    const Nk = keyBytes.length / 4;
+    if (keyBytes.length !== 16 && keyBytes.length !== 24) {
+      throw new Error("AES 密钥长度必须为 16 / 24 / 32 字节，实际 " + keyBytes.length);
+    }
+    const Nr = Nk + 6;
+    const w = new Uint8Array(16 * (Nr + 1));
+    w.set(keyBytes);
+    let rcon = 1;
+    for (let i = Nk; i < 4 * (Nr + 1); i++) {
+      let t0 = w[(i - 1) * 4];
+      let t1 = w[(i - 1) * 4 + 1];
+      let t2 = w[(i - 1) * 4 + 2];
+      let t3 = w[(i - 1) * 4 + 3];
+      if (i % Nk === 0) {
+        const tmp = t0;
+        t0 = AES_SBOX[t1] ^ rcon;
+        t1 = AES_SBOX[t2];
+        t2 = AES_SBOX[t3];
+        t3 = AES_SBOX[tmp];
+        rcon = ((rcon << 1) ^ (rcon & 0x80 ? 0x1b : 0)) & 0xff;
+      } else if (Nk > 6 && i % Nk === 4) {
+        t0 = AES_SBOX[t0];
+        t1 = AES_SBOX[t1];
+        t2 = AES_SBOX[t2];
+        t3 = AES_SBOX[t3];
+      }
+      w[i * 4] = w[(i - Nk) * 4] ^ t0;
+      w[i * 4 + 1] = w[(i - Nk) * 4 + 1] ^ t1;
+      w[i * 4 + 2] = w[(i - Nk) * 4 + 2] ^ t2;
+      w[i * 4 + 3] = w[(i - Nk) * 4 + 3] ^ t3;
+    }
+    return { w, Nr };
+  }
+
+  function aesDecryptBlock(block, ks) {
+    const st = new Uint8Array(block);
+    const { w, Nr } = ks;
+    for (let i = 0; i < 16; i++) st[i] ^= w[Nr * 16 + i];
+    for (let round = Nr - 1; round >= 0; round--) {
+      // InvShiftRows
+      const t = new Uint8Array(st);
+      st[0] = t[0]; st[1] = t[13]; st[2] = t[10]; st[3] = t[7];
+      st[4] = t[4]; st[5] = t[1]; st[6] = t[14]; st[7] = t[11];
+      st[8] = t[8]; st[9] = t[5]; st[10] = t[2]; st[11] = t[15];
+      st[12] = t[12]; st[13] = t[9]; st[14] = t[6]; st[15] = t[3];
+      // InvSubBytes
+      for (let i = 0; i < 16; i++) st[i] = AES_INV_SBOX[st[i]];
+      // AddRoundKey
+      for (let i = 0; i < 16; i++) st[i] ^= w[round * 16 + i];
+      if (round !== 0) {
+        // InvMixColumns
+        for (let c = 0; c < 4; c++) {
+          const a0 = st[c * 4];
+          const a1 = st[c * 4 + 1];
+          const a2 = st[c * 4 + 2];
+          const a3 = st[c * 4 + 3];
+          st[c * 4] = gfMul(a0, 14) ^ gfMul(a1, 11) ^ gfMul(a2, 13) ^ gfMul(a3, 9);
+          st[c * 4 + 1] = gfMul(a0, 9) ^ gfMul(a1, 14) ^ gfMul(a2, 11) ^ gfMul(a3, 13);
+          st[c * 4 + 2] = gfMul(a0, 13) ^ gfMul(a1, 9) ^ gfMul(a2, 14) ^ gfMul(a3, 11);
+          st[c * 4 + 3] = gfMul(a0, 11) ^ gfMul(a1, 13) ^ gfMul(a2, 9) ^ gfMul(a3, 14);
+        }
+      }
+    }
+    return st;
+  }
+
+  // PKCS7 填充 / 去填充
+  function pkcs7Pad(bytes, blockSize) {
+    blockSize = blockSize || 16;
+    const pad = blockSize - (bytes.length % blockSize);
+    const out = new Uint8Array(bytes.length + pad);
+    out.set(bytes);
+    out.fill(pad, bytes.length);
+    return out;
+  }
+
+  function pkcs7Unpad(bytes, blockSize) {
+    blockSize = blockSize || 16;
+    if (!bytes.length || bytes.length % blockSize !== 0) {
+      throw new Error("密文长度不是分组大小的整数倍");
+    }
+    const pad = bytes[bytes.length - 1];
+    if (pad < 1 || pad > blockSize) throw new Error("PKCS7 填充无效（可能是密钥错误）");
+    for (let i = bytes.length - pad; i < bytes.length; i++) {
+      if (bytes[i] !== pad) throw new Error("PKCS7 填充无效（可能是密钥错误）");
+    }
+    return bytes.subarray(0, bytes.length - pad);
+  }
+
+  // AES-ECB（无 IV），mode: "encrypt" | "decrypt"
+  function aesEcbProcess(keyBytes, dataBytes, mode) {
+    const ks = aesExpandKey(keyBytes);
+    if (mode === "decrypt") {
+      if (dataBytes.length % 16 !== 0) throw new Error("ECB 密文长度必须为 16 的倍数");
+      const out = new Uint8Array(dataBytes.length);
+      for (let off = 0; off < dataBytes.length; off += 16) {
+        out.set(aesDecryptBlock(dataBytes.subarray(off, off + 16), ks), off);
+      }
+      return pkcs7Unpad(out);
+    }
+    const padded = pkcs7Pad(dataBytes);
+    const out = new Uint8Array(padded.length);
+    for (let off = 0; off < padded.length; off += 16) {
+      out.set(aesEncryptBlock(padded.subarray(off, off + 16), ks), off);
+    }
+    return out;
+  }
+
+  // AES-CBC，iv 必须 16 字节
+  function aesCbcProcess(keyBytes, ivBytes, dataBytes, mode) {
+    if (ivBytes.length !== 16) throw new Error("CBC 的 IV 必须 16 字节，实际 " + ivBytes.length);
+    const ks = aesExpandKey(keyBytes);
+    if (mode === "decrypt") {
+      if (dataBytes.length % 16 !== 0) throw new Error("CBC 密文长度必须为 16 的倍数");
+      const out = new Uint8Array(dataBytes.length);
+      let prev = ivBytes;
+      for (let off = 0; off < dataBytes.length; off += 16) {
+        const blk = aesDecryptBlock(dataBytes.subarray(off, off + 16), ks);
+        for (let i = 0; i < 16; i++) out[off + i] = blk[i] ^ prev[i];
+        prev = dataBytes.subarray(off, off + 16);
+      }
+      return pkcs7Unpad(out);
+    }
+    const padded = pkcs7Pad(dataBytes);
+    const out = new Uint8Array(padded.length);
+    let prev = ivBytes;
+    for (let off = 0; off < padded.length; off += 16) {
+      const blk = new Uint8Array(16);
+      for (let i = 0; i < 16; i++) blk[i] = padded[off + i] ^ prev[i];
+      const enc = aesEncryptBlock(blk, ks);
+      out.set(enc, off);
+      prev = enc;
+    }
+    return out;
+  }
+
+  // 字段级加解密：AES-ECB（Hutool SymmetricCrypto 默认，Base64 输出）
+  function aesEcbEncryptBase64(plainText, keyText) {
+    const keyBytes = bytesFromUtf8(keyText);
+    const out = aesEcbProcess(keyBytes, bytesFromUtf8(plainText), "encrypt");
+    return bytesToBase64(out);
+  }
+
+  function aesEcbDecryptBase64(cipherText, keyText) {
+    const keyBytes = bytesFromUtf8(keyText);
+    // Hutool 先尝试按 Base64 解，失败再按 Hex 解
+    let data;
+    try {
+      data = base64ToBytes(String(cipherText || "").trim());
+    } catch (e) {
+      data = hexToBytes(String(cipherText || "").trim());
+    }
+    return bytesToUtf8(aesEcbProcess(keyBytes, data, "decrypt"));
+  }
+
+  // 字段级加解密：AES-CBC（Hutool new AES("CBC","PKCS7Padding",key,iv)，Hex 输出）
+  function aesCbcEncryptHex(plainText, keyText, ivText) {
+    const out = aesCbcProcess(
+      bytesFromUtf8(keyText),
+      bytesFromUtf8(ivText),
+      bytesFromUtf8(plainText),
+      "encrypt"
+    );
+    return bytesToHex(out);
+  }
+
+  function aesCbcDecryptHex(cipherText, keyText, ivText) {
+    return bytesToUtf8(
+      aesCbcProcess(
+        bytesFromUtf8(keyText),
+        bytesFromUtf8(ivText),
+        hexToBytes(String(cipherText || "").trim()),
+        "decrypt"
+      )
+    );
   }
 
   // ---- DER（PKCS#8 / PKCS#1 私钥解析） ----
@@ -733,8 +929,31 @@
     // 生产环境（ybj.shanxi.gov.cn）
     prodPrivateKey: "",
     prodPublicKey: "",
-    // 是否自动解密请求/响应体
+    // 是否自动解密请求/响应体（信封级 RSA+AES-GCM）
     autoDecrypt: true,
+
+    // ---- 字段级敏感字段加密（业务侧 AuthAspect / GCMAESUtils） ----
+    // cw（单位端）：AES-128-ECB/PKCS5Padding + Base64，密钥 paramsAesKey
+    //   ggfw.jiaMiBiz.needToEncrypt: ACCESSTOKEN,REFRESHTOKEN,EMPID,EMPNO
+    //   ggfw.jiaMiBiz.paramsAesKey: 出入参 AES 密钥
+    //   ggfw.jiaMiBiz.tokenAesKey : accessToken / refreshToken 专用密钥
+    cwParamsAesKey: "",
+    cwTokenAesKey: "",
+    cwEncFields: "ACCESSTOKEN,REFRESHTOKEN,EMPID,EMPNO",
+
+    // pw（个人端）：AES-128-CBC/PKCS7Padding + Hex，key=password iv=salt
+    //   AES.token  : token 字段
+    //   AES.psnNo  : 人员编号
+    //   AES.certNo : 证件号码
+    pwTokenPassword: "",
+    pwTokenSalt: "",
+    pwPsnNoPassword: "",
+    pwPsnNoSalt: "",
+    pwCertNoPassword: "",
+    pwCertNoSalt: "",
+
+    // 字段解密是否随详情页自动执行（默认关闭，仅手动点按钮）
+    autoDecryptFields: false,
   };
 
   function getDecryptConfig() {
@@ -1353,6 +1572,180 @@
     }
 
     return result;
+  }
+
+  // ========== field-crypto.js ==========
+  // ========== 字段级敏感字段加解密（cw / pw 业务侧算法） ==========
+  // 与信封级（RSA + AES-256-GCM）无关：这里处理的是明文字段被二次加密的情况。
+  //
+  // cw（单位端）AuthAspect.recursionDealData：
+  //   SymmetricCrypto(AES, paramsAesKey.getBytes()) → AES-128-ECB/PKCS5Padding
+  //   输出 Base64；字段名大写匹配 needToEncrypt（ACCESSTOKEN/REFRESHTOKEN/EMPID/EMPNO）
+  //   accessToken / refreshToken 另用 tokenAesKey
+  //
+  // pw（个人端）AuthAspect / GCMAESUtils.encrypt_HutoolAndAes：
+  //   new AES("CBC","PKCS7Padding", password.getBytes(), salt.getBytes())
+  //   输出 Hex；证书号用 certNo 那组，人员编号用 psnNo 那组
+
+  // 字段名 → 使用哪组密钥（大小写不敏感）
+  const FIELD_KEY_RULES = [
+    // cw 风格字段（Base64/ECB）
+    { names: ["accesstoken"], env: "cwToken", mode: "ecb-base64", label: "ACCESS TOKEN" },
+    { names: ["refreshtoken"], env: "cwToken", mode: "ecb-base64", label: "REFRESH TOKEN" },
+    { names: ["empid"], env: "cwParams", mode: "ecb-base64", label: "EMPID" },
+    { names: ["empno"], env: "cwParams", mode: "ecb-base64", label: "EMPNO" },
+    // pw 风格字段（Hex/CBC）
+    { names: ["certno", "cert_no", "certnumber"], env: "pwCertNo", mode: "cbc-hex", label: "证件号码" },
+    { names: ["psnno", "psn_no", "psnnumber"], env: "pwPsnNo", mode: "cbc-hex", label: "人员编号" },
+    // pw 的 AES.token：字段名就叫 token（且必须是 Hex 形态才可解，见 isFieldDecryptable）
+    { names: ["token"], env: "pwToken", mode: "cbc-hex", label: "token" },
+  ];
+
+  // 从配置里取出某组密钥
+  function getFieldKeySet(envKey) {
+    const c = getDecryptConfig();
+    if (envKey === "cwToken") {
+      return c.cwTokenAesKey
+        ? { kind: "cwToken", key: c.cwTokenAesKey, iv: "", mode: "ecb-base64", label: "tokenAesKey" }
+        : null;
+    }
+    if (envKey === "cwParams") {
+      return c.cwParamsAesKey
+        ? { kind: "cwParams", key: c.cwParamsAesKey, iv: "", mode: "ecb-base64", label: "paramsAesKey" }
+        : null;
+    }
+    if (envKey === "pwCertNo") {
+      return c.pwCertNoPassword && c.pwCertNoSalt
+        ? {
+            kind: "pwCertNo",
+            key: c.pwCertNoPassword,
+            iv: c.pwCertNoSalt,
+            mode: "cbc-hex",
+            label: "AES.certNo",
+          }
+        : null;
+    }
+    if (envKey === "pwPsnNo") {
+      return c.pwPsnNoPassword && c.pwPsnNoSalt
+        ? {
+            kind: "pwPsnNo",
+            key: c.pwPsnNoPassword,
+            iv: c.pwPsnNoSalt,
+            mode: "cbc-hex",
+            label: "AES.psnNo",
+          }
+        : null;
+    }
+    if (envKey === "pwToken") {
+      return c.pwTokenPassword && c.pwTokenSalt
+        ? {
+            kind: "pwToken",
+            key: c.pwTokenPassword,
+            iv: c.pwTokenSalt,
+            mode: "cbc-hex",
+            label: "AES.token",
+          }
+        : null;
+    }
+    return null;
+  }
+
+  // 字段名匹配规则（返回 null 表示不处理）
+  function matchFieldRule(fieldName) {
+    if (typeof fieldName !== "string" || !fieldName) return null;
+    const lower = fieldName.toLowerCase();
+    for (let i = 0; i < FIELD_KEY_RULES.length; i++) {
+      const rule = FIELD_KEY_RULES[i];
+      if (rule.names.indexOf(lower) !== -1) return rule;
+    }
+    return null;
+  }
+
+  // 该字段是否「可能」加密（用于决定是否显示解密按钮）
+  // 除字段名外还按密文形态过滤，避免给普通明文误加按钮：
+  //   cbc-hex    → 必须是偶数长度纯十六进制（且长度 ≥ 32，即至少 2 个分组）
+  //   ecb-base64 → 必须是 4 的倍数的标准 Base64
+  function isFieldDecryptable(fieldName, value) {
+    if (typeof value !== "string" || value.length < 8) return false;
+    const rule = matchFieldRule(fieldName);
+    if (!rule) return false;
+    if (!getFieldKeySet(rule.env)) return false;
+    const text = value.trim();
+    if (rule.mode === "cbc-hex") {
+      return text.length >= 32 && text.length % 32 === 0 && /^[0-9a-fA-F]+$/.test(text);
+    }
+    return text.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(text);
+  }
+
+  // 解密单个字段；返回 { ok, plain, error, label }
+  function decryptFieldValue(fieldName, value) {
+    const rule = matchFieldRule(fieldName);
+    if (!rule) return { ok: false, error: "不是已知的敏感字段" };
+    const keys = getFieldKeySet(rule.env);
+    if (!keys) {
+      return {
+        ok: false,
+        error:
+          "未配置该字段的密钥（设置 → 敏感字段加密）",
+      };
+    }
+    const text = String(value == null ? "" : value).trim();
+    if (!text) return { ok: false, error: "字段值为空" };
+    try {
+      const plain =
+        keys.mode === "ecb-base64"
+          ? aesEcbDecryptBase64(text, keys.key)
+          : aesCbcDecryptHex(text, keys.key, keys.iv);
+      return { ok: true, plain: plain, label: keys.label, kind: keys.kind };
+    } catch (e) {
+      return {
+        ok: false,
+        error:
+          "解密失败：" +
+          (e && e.message ? e.message : String(e)) +
+          "（请确认密钥与站点环境一致）",
+      };
+    }
+  }
+
+  // 加密单个字段（还原用：明文 → 原密文格式）
+  function encryptFieldValue(fieldName, plainValue) {
+    const rule = matchFieldRule(fieldName);
+    if (!rule) return { ok: false, error: "不是已知的敏感字段" };
+    const keys = getFieldKeySet(rule.env);
+    if (!keys) return { ok: false, error: "未配置该字段的密钥" };
+    try {
+      const cipher =
+        keys.mode === "ecb-base64"
+          ? aesEcbEncryptBase64(String(plainValue), keys.key)
+          : aesCbcEncryptHex(String(plainValue), keys.key, keys.iv);
+      return { ok: true, cipher: cipher, label: keys.label };
+    } catch (e) {
+      return { ok: false, error: "加密失败：" + (e && e.message ? e.message : String(e)) };
+    }
+  }
+
+  // 该字段当前是不是「已被本工具解密」的明文（用于按钮态判断）
+  // 由于无法区分明文与密文，这里改用 DOM 状态记录，不在此函数判断。
+
+  // 递归统计 body 中可解密的敏感字段（用于详情页提示）
+  function countDecryptableFields(value, depth) {
+    depth = depth || 0;
+    if (depth > 14 || value == null) return 0;
+    if (typeof value !== "object") return 0;
+    let n = 0;
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length && i < 200; i++) {
+        n += countDecryptableFields(value[i], depth + 1);
+      }
+      return n;
+    }
+    Object.keys(value).forEach((key) => {
+      const v = value[key];
+      if (isFieldDecryptable(key, v)) n++;
+      if (v && typeof v === "object") n += countDecryptableFields(v, depth + 1);
+    });
+    return n;
   }
 
   // ========== console.js ==========
@@ -2546,6 +2939,65 @@
           cursor: pointer;
           }
           .jt-enc:hover { background: #fee2e2; }
+
+          .detail-field-hint {
+          margin-top: 6px;
+          padding: 6px 10px;
+          border-radius: 6px;
+          background: #eff6ff;
+          border: 1px solid #dbeafe;
+          color: #1d4ed8;
+          font-size: 11.5px;
+          line-height: 1.5;
+          }
+
+          /* —— 字段级敏感字段：解密 / 还原 —— */
+          .jt-field-wrap,
+          .kv-field-wrap {
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          flex-wrap: wrap;
+          max-width: 100%;
+          }
+          .jt-field-cipher {
+          background: #fef3f2;
+          border-radius: 4px;
+          padding: 0 5px;
+          word-break: break-all;
+          }
+          .jt-field-plain {
+          background: #ecfdf3;
+          border-radius: 4px;
+          padding: 0 5px;
+          color: #15803d;
+          word-break: break-all;
+          }
+          .jt-field-btn {
+          flex-shrink: 0;
+          padding: 0 7px;
+          height: 18px;
+          font-size: 10.5px;
+          line-height: 18px;
+          border-radius: 4px;
+          border: 1px solid #bfdbfe;
+          background: #eff6ff;
+          color: #1d4ed8;
+          cursor: pointer;
+          transition: background .12s, border-color .12s, color .12s;
+          }
+          .jt-field-btn:hover { background: #dbeafe; border-color: #93c5fd; }
+          .jt-field-btn.is-plain {
+          border-color: #bbf7d0;
+          background: #ecfdf3;
+          color: #15803d;
+          }
+          .jt-field-btn.is-plain:hover { background: #d1fae5; border-color: #86efac; }
+          .jt-field-btn.is-error {
+          border-color: #fecaca;
+          background: #fef2f2;
+          color: #b91c1c;
+          }
           .jt-more {
           border: none;
           background: #eef4ff;
@@ -3832,6 +4284,48 @@
         pre.textContent = rawText;
         bodyEl.appendChild(pre);
       }
+    } else if (typeof value === "string" && isFieldDecryptable(key, value)) {
+      // 存储项本身就是敏感字段（如 localStorage.accessToken = 密文）
+      const row2 = doc.createElement("div");
+      row2.className = "kv-field-wrap";
+      const valueSpan = doc.createElement("span");
+      valueSpan.className = "jt-string jt-field-cipher";
+      valueSpan.textContent = JSON.stringify(value);
+      row2.appendChild(valueSpan);
+
+      const btn = doc.createElement("button");
+      btn.type = "button";
+      btn.className = "jt-field-btn";
+      btn.textContent = "解密";
+      btn.title = "解密该敏感字段（" + matchFieldRule(key).label + "）";
+      let decrypted = false;
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (!decrypted) {
+          const r = decryptFieldValue(key, value);
+          if (!r.ok) {
+            btn.textContent = "解密失败";
+            btn.className = "jt-field-btn is-error";
+            btn.title = r.error;
+            appToast(r.error, "error");
+            return;
+          }
+          valueSpan.textContent = JSON.stringify(r.plain);
+          valueSpan.className = "jt-string jt-field-plain";
+          valueSpan.title = "已解密（" + r.label + "）";
+          btn.textContent = "还原";
+          btn.className = "jt-field-btn is-plain";
+          decrypted = true;
+        } else {
+          valueSpan.textContent = JSON.stringify(value);
+          valueSpan.className = "jt-string jt-field-cipher";
+          btn.textContent = "解密";
+          btn.className = "jt-field-btn";
+          decrypted = false;
+        }
+      });
+      row2.appendChild(btn);
+      bodyEl.appendChild(row2);
     } else {
       const pre = doc.createElement("pre");
       pre.textContent = rawText || "(空字符串)";
@@ -4772,6 +5266,111 @@
       "</span>";
     decSection.appendChild(tip);
     body.appendChild(decSection);
+
+    // ---- 敏感字段加密（cw / pw 业务侧字段级 AES） ----
+    const fieldSection = document.createElement("div");
+    fieldSection.className = "api-settings-section";
+    const fieldTitle = document.createElement("div");
+    fieldTitle.className = "api-settings-section-title";
+    fieldTitle.textContent = "敏感字段加密";
+    fieldSection.appendChild(fieldTitle);
+
+    const fieldHint = document.createElement("div");
+    fieldHint.className = "api-settings-hint";
+    fieldHint.textContent =
+      "业务侧会把部分明文字段再加密一次（如 EMPNO、证件号、人员编号、AccessToken）。" +
+      "配置后，请求体 / 响应体 / 存储面板中的这些字段旁会出现「解密」按钮。";
+    fieldSection.appendChild(fieldHint);
+
+    // 通用字段输入
+    const fieldInputs = {};
+    function addFieldRow(label, key, placeholder, hintText) {
+      const wrap = document.createElement("div");
+      wrap.className = "api-settings-field";
+      const lab = document.createElement("label");
+      lab.textContent = label;
+      wrap.appendChild(lab);
+      const input = document.createElement("input");
+      input.type = "text";
+      input.placeholder = placeholder || "";
+      input.spellcheck = false;
+      input.autocomplete = "off";
+      input.value = cfg[key] || "";
+      if (hintText) {
+        const h = document.createElement("div");
+        h.className = "api-settings-key-status";
+        h.textContent = hintText;
+        wrap.appendChild(input);
+        wrap.appendChild(h);
+      } else {
+        wrap.appendChild(input);
+      }
+      fieldSection.appendChild(wrap);
+      fieldInputs[key] = input;
+    }
+
+    // cw（单位端）：AES-128-ECB + Base64
+    const cwGroup = document.createElement("div");
+    cwGroup.className = "api-key-group";
+    const cwHead = document.createElement("div");
+    cwHead.className = "api-key-group-head";
+    cwHead.innerHTML =
+      '<span class="env-dot dot-test"></span>' +
+      '<span class="api-key-group-title">单位端 cw · AES-128-ECB</span>' +
+      '<span class="api-key-group-desc">输出 Base64</span>';
+    cwGroup.appendChild(cwHead);
+    fieldSection.appendChild(cwGroup);
+    addFieldRow(
+      "paramsAesKey（出入参）",
+      "cwParamsAesKey",
+      "16 位，如 ggfw.jiaMiBiz.paramsAesKey",
+      "用于 EMPID / EMPNO 等业务字段"
+    );
+    addFieldRow(
+      "tokenAesKey（令牌）",
+      "cwTokenAesKey",
+      "16 位，如 ggfw.jiaMiBiz.tokenAesKey",
+      "用于 ACCESSTOKEN / REFRESHTOKEN"
+    );
+    // 把 cw 的输入挪进分组
+    ["cwParamsAesKey", "cwTokenAesKey"].forEach((k) => {
+      cwGroup.appendChild(fieldInputs[k].parentElement);
+    });
+
+    // pw（个人端）：AES-128-CBC + Hex
+    const pwGroup = document.createElement("div");
+    pwGroup.className = "api-key-group";
+    const pwHead = document.createElement("div");
+    pwHead.className = "api-key-group-head";
+    pwHead.innerHTML =
+      '<span class="env-dot dot-prod"></span>' +
+      '<span class="api-key-group-title">个人端 pw · AES-128-CBC</span>' +
+      '<span class="api-key-group-desc">输出 Hex，key + iv</span>';
+    pwGroup.appendChild(pwHead);
+    fieldSection.appendChild(pwGroup);
+    addFieldRow("AES.token.password", "pwTokenPassword", "16 位");
+    addFieldRow("AES.token.salt（IV）", "pwTokenSalt", "16 位");
+    addFieldRow("AES.psnNo.password", "pwPsnNoPassword", "16 位");
+    addFieldRow("AES.psnNo.salt（IV）", "pwPsnNoSalt", "16 位");
+    addFieldRow("AES.certNo.password", "pwCertNoPassword", "16 位");
+    addFieldRow("AES.certNo.salt（IV）", "pwCertNoSalt", "16 位");
+    ["pwTokenPassword", "pwTokenSalt", "pwPsnNoPassword", "pwPsnNoSalt", "pwCertNoPassword", "pwCertNoSalt"].forEach(
+      (k) => {
+        pwGroup.appendChild(fieldInputs[k].parentElement);
+      }
+    );
+
+    // 出参脱敏字段提示
+    const desensitizeTip = document.createElement("div");
+    desensitizeTip.className = "api-settings-tip";
+    desensitizeTip.innerHTML =
+      "<span>🧩</span><span>" +
+      "字段名匹配：<code>accessToken / refreshToken / empId / empNo</code> 走 cw；" +
+      "<code>certNo / psnNo</code> 走 pw。密钥只保存在本机。" +
+      "</span>";
+    fieldSection.appendChild(desensitizeTip);
+
+    body.appendChild(fieldSection);
     panel.appendChild(body);
 
     // 底部
@@ -4836,12 +5435,49 @@
       GM_setValue("apiMonitorKeywords", newKeywords.join(","));
       monitorKeywords = newKeywords;
 
+      // 字段级密钥：长度必须为 16 / 24 / 32 字节（AES），否则阻止保存
+      const fieldKeys = [
+        "cwParamsAesKey",
+        "cwTokenAesKey",
+        "pwTokenPassword",
+        "pwTokenSalt",
+        "pwPsnNoPassword",
+        "pwPsnNoSalt",
+        "pwCertNoPassword",
+        "pwCertNoSalt",
+      ];
+      for (let i = 0; i < fieldKeys.length; i++) {
+        const k = fieldKeys[i];
+        const v = fieldInputs[k] ? fieldInputs[k].value.trim() : "";
+        if (!v) continue;
+        if (k.indexOf("Salt") !== -1) {
+          // IV 固定 16 字节（AES-CBC）
+          if (v.length !== 16) {
+            fieldInputs[k].focus();
+            invalidToast("salt / IV 必须为 16 个字符（AES-CBC 固定 16 字节 IV）");
+            return;
+          }
+        } else if ([16, 24, 32].indexOf(v.length) === -1) {
+          fieldInputs[k].focus();
+          invalidToast("AES 密钥长度必须为 16 / 24 / 32 个字符");
+          return;
+        }
+      }
+
       const next = Object.assign({}, getDecryptConfig(), {
         testPrivateKey: testGroup.inputs.privateKey.value.trim(),
         testPublicKey: testGroup.inputs.publicKey.value.trim(),
         prodPrivateKey: prodGroup.inputs.privateKey.value.trim(),
         prodPublicKey: prodGroup.inputs.publicKey.value.trim(),
         autoDecrypt: autoSwitch.checked,
+        cwParamsAesKey: fieldInputs.cwParamsAesKey.value.trim(),
+        cwTokenAesKey: fieldInputs.cwTokenAesKey.value.trim(),
+        pwTokenPassword: fieldInputs.pwTokenPassword.value.trim(),
+        pwTokenSalt: fieldInputs.pwTokenSalt.value.trim(),
+        pwPsnNoPassword: fieldInputs.pwPsnNoPassword.value.trim(),
+        pwPsnNoSalt: fieldInputs.pwPsnNoSalt.value.trim(),
+        pwCertNoPassword: fieldInputs.pwCertNoPassword.value.trim(),
+        pwCertNoSalt: fieldInputs.pwCertNoSalt.value.trim(),
       });
       saveDecryptConfig(next);
 
@@ -6268,7 +6904,64 @@
       return span;
     }
 
+    // 敏感字段（cw/pw 字段级加密）：值后附加「解密 / 还原」按钮
+    // 点击解密 → 值就地替换为明文，按钮变「还原」；点击还原 → 回到原密文
+    function renderFieldValueWithToggle(parent, v, key) {
+      const valueSpan = doc.createElement("span");
+      valueSpan.className = "jt-string jt-field-cipher";
+      valueSpan.textContent = JSON.stringify(v);
+      valueSpan.title = "敏感字段密文（" + v.length + " 字符）";
+      parent.appendChild(valueSpan);
+
+      const btn = doc.createElement("button");
+      btn.type = "button";
+      btn.className = "jt-field-btn";
+      btn.textContent = "解密";
+      btn.title = "解密该敏感字段（" + matchFieldRule(key).label + "）";
+
+      let decrypted = false;
+      let plainText = "";
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (!decrypted) {
+          const r = decryptFieldValue(key, v);
+          if (!r.ok) {
+            btn.textContent = "解密失败";
+            btn.className = "jt-field-btn is-error";
+            btn.title = r.error;
+            appToast(r.error, "error");
+            return;
+          }
+          plainText = r.plain;
+          valueSpan.textContent = JSON.stringify(plainText);
+          valueSpan.className = "jt-string jt-field-plain";
+          valueSpan.title = "已解密（" + r.label + "）";
+          btn.textContent = "还原";
+          btn.className = "jt-field-btn is-plain";
+          btn.title = "还原为原始密文";
+          decrypted = true;
+        } else {
+          valueSpan.textContent = JSON.stringify(v);
+          valueSpan.className = "jt-string jt-field-cipher";
+          valueSpan.title = "敏感字段密文（" + v.length + " 字符）";
+          btn.textContent = "解密";
+          btn.className = "jt-field-btn";
+          btn.title = "解密该敏感字段（" + matchFieldRule(key).label + "）";
+          decrypted = false;
+        }
+      });
+      parent.appendChild(btn);
+    }
+
     function renderPrimitive(v, key) {
+      // 字段级敏感字段：值 + 解密按钮（需要容器同时容纳两者）
+      if (typeof v === "string" && v && isFieldDecryptable(key, v)) {
+        const wrap = doc.createElement("span");
+        wrap.className = "jt-field-wrap";
+        renderFieldValueWithToggle(wrap, v, key);
+        return wrap;
+      }
+
       const span = doc.createElement("span");
       if (v === null) {
         span.className = "jt-null";
@@ -6863,6 +7556,18 @@
         const pre = doc.createElement("pre");
         pre.textContent = sourceText();
         bodyWrap.appendChild(pre);
+
+        // 原文视图无法逐字段插入按钮：提示可切到树形视图按字段解密
+        if (cls.kind === "json") {
+          const fieldCount = countDecryptableFields(cls.data, 0);
+          if (fieldCount > 0) {
+            const hint = doc.createElement("div");
+            hint.className = "detail-field-hint";
+            hint.textContent =
+              "检测到 " + fieldCount + " 个敏感字段，点上方「美化」可逐字段解密";
+            bodyWrap.appendChild(hint);
+          }
+        }
       }
 
       // 解密失败原因：无法解密时必须告诉用户为什么，而不是只显示密文
