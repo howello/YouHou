@@ -1,43 +1,143 @@
-  // 序列化历史用于落盘：超长 body 截断为前缀 + 标注；内存 requestHistory 保持完整
+  // 单条历史序列化：超长 body 截断为前缀 + 标注；内存 requestHistory 保持完整
   // 注意：截断后仍是字符串，恢复历史时详情页可正常按文本展示
+  function serializeHistoryItem(item) {
+    const copy = { ...item };
+    const truncate = (val) => {
+      if (typeof val === "string") {
+        if (val.length <= BODY_PERSIST_MAX_CHARS) return val;
+        return (
+          val.slice(0, BODY_PERSIST_MAX_CHARS) +
+          `\n\n[已省略，原始长度 ${val.length} 字符]`
+        );
+      }
+      if (val && typeof val === "object") {
+        try {
+          const s = JSON.stringify(val);
+          if (s.length > BODY_PERSIST_MAX_CHARS) {
+            // 必须返回截断后的字符串：原实现虽检测了长度却仍返回完整对象，
+            // 导致 obj 形态的明文/密文根本不截断。
+            return (
+              s.slice(0, BODY_PERSIST_MAX_CHARS) +
+              `\n\n[已省略，原始长度 ${s.length} 字符]`
+            );
+          }
+        } catch (e) {}
+      }
+      return val;
+    };
+    copy.requestBody = truncate(copy.requestBody);
+    copy.responseBody = truncate(copy.responseBody);
+    // 解密明文随历史一起落盘：重新打开页面后无需会话密钥也能查看明文
+    if (copy.requestBodyPlain != null) copy.requestBodyPlain = truncate(copy.requestBodyPlain);
+    if (copy.responseBodyPlain != null) copy.responseBodyPlain = truncate(copy.responseBodyPlain);
+    // 去掉仅用于采集去重/中止结算的运行时字段，避免落盘后干扰恢复
+    delete copy._sent;
+    delete copy._finished;
+    delete copy._listed;
+    delete copy._startTime;
+    // 解密缓存含会话密钥与完整明文，绝不能落盘（恢复时会重新按需解密）；
+    // _decryptSession 里的 RSA 私钥字段含 BigInt，序列化会直接抛错，必须剔除。
+    delete copy._decryptCache;
+    delete copy._decryptSession;
+    // 已省略的条目在恢复后提示
+    copy._persisted = true;
+    return copy;
+  }
+
+  // 单条序列化结果缓存：仅当 请求体/响应体/明文 的引用变化时才重新序列化。
+  // 历史 100 条、body 各 50KB 时，全量 stringify 每次可达数 MB，流量大时会周期性卡顿。
+  const historyItemJsonCache = new WeakMap();
+
   function serializeHistoryForPersist(history) {
-    return history.map((item) => {
-      const copy = { ...item };
-      const truncate = (val) => {
-        if (typeof val === "string") {
-          if (val.length <= BODY_PERSIST_MAX_CHARS) return val;
-          return (
-            val.slice(0, BODY_PERSIST_MAX_CHARS) +
-            `\n\n[已省略，原始长度 ${val.length} 字符]`
-          );
+    const parts = [];
+    let totalChars = 0;
+    let budgetExceeded = false;
+    for (let i = 0; i < history.length; i++) {
+      const item = history[i];
+      if (!item || typeof item !== "object") {
+        parts.push("null");
+        continue;
+      }
+      const cached = historyItemJsonCache.get(item);
+      let json = null;
+      if (
+        cached &&
+        cached.status === item.status &&
+        cached.duration === item.duration &&
+        cached.requestBody === item.requestBody &&
+        cached.responseBody === item.responseBody &&
+        cached.requestBodyPlain === item.requestBodyPlain &&
+        cached.responseBodyPlain === item.responseBodyPlain &&
+        cached.headers === item.headers &&
+        cached.responseHeaders === item.responseHeaders
+      ) {
+        json = cached.json;
+      }
+      if (json == null) {
+        try {
+          json = JSON.stringify(serializeHistoryItem(item));
+        } catch (e) {
+          json = "null";
         }
-        if (val && typeof val === "object") {
+        historyItemJsonCache.set(item, {
+          status: item.status,
+          duration: item.duration,
+          requestBody: item.requestBody,
+          responseBody: item.responseBody,
+          requestBodyPlain: item.requestBodyPlain,
+          responseBodyPlain: item.responseBodyPlain,
+          headers: item.headers,
+          responseHeaders: item.responseHeaders,
+          json: json,
+        });
+      }
+
+      // 总预算保护：累计超过预算后，后续条目只保留精简摘要（最近的在最前，优先保留）
+      totalChars += json.length;
+      if (!budgetExceeded && totalChars > HISTORY_PERSIST_TOTAL_MAX_CHARS) {
+        budgetExceeded = true;
+        // 当前这条本身已超预算：替换为精简版，避免单条就撑爆存储
+        if (json.length > BODY_PERSIST_MAX_CHARS) {
           try {
-            const s = JSON.stringify(val);
-            if (s.length > BODY_PERSIST_MAX_CHARS) {
-              return (
-                s.slice(0, BODY_PERSIST_MAX_CHARS) +
-                `\n\n[已省略，原始长度 ${s.length} 字符]`
-              );
-            }
-          } catch (e) {}
+            json = JSON.stringify({
+              id: item.id,
+              url: item.url,
+              method: item.method,
+              status: item.status,
+              duration: item.duration,
+              timestamp: item.timestamp,
+              headers: item.headers || {},
+              responseHeaders: item.responseHeaders || {},
+              requestBody: "[超出历史落盘预算，已省略]",
+              responseBody: "[超出历史落盘预算，已省略]",
+              _persisted: true,
+            });
+          } catch (e) {
+            /* 保持原 json */
+          }
         }
-        return val;
-      };
-      copy.requestBody = truncate(copy.requestBody);
-      copy.responseBody = truncate(copy.responseBody);
-      // 解密明文随历史一起落盘：重新打开页面后无需会话密钥也能查看明文
-      if (copy.requestBodyPlain != null) copy.requestBodyPlain = truncate(copy.requestBodyPlain);
-      if (copy.responseBodyPlain != null) copy.responseBodyPlain = truncate(copy.responseBodyPlain);
-      // 去掉仅用于采集去重/中止结算的运行时字段，避免落盘后干扰恢复
-      delete copy._sent;
-      delete copy._finished;
-      delete copy._listed;
-      delete copy._startTime;
-      // 已省略的条目在恢复后提示
-      copy._persisted = true;
-      return copy;
-    });
+      } else if (budgetExceeded) {
+        try {
+          json = JSON.stringify({
+            id: item.id,
+            url: item.url,
+            method: item.method,
+            status: item.status,
+            duration: item.duration,
+            timestamp: item.timestamp,
+            headers: item.headers || {},
+            responseHeaders: item.responseHeaders || {},
+            requestBody: "[超出历史落盘预算，已省略]",
+            responseBody: "[超出历史落盘预算，已省略]",
+            _persisted: true,
+          });
+        } catch (e) {
+          /* 保持原 json */
+        }
+      }
+      parts.push(json);
+    }
+    return "[" + parts.join(",") + "]";
   }
 
   function schedulePersistRequestHistory() {
@@ -47,7 +147,7 @@
       try {
         GM_setValue(
           "apiRequestHistory",
-          JSON.stringify(serializeHistoryForPersist(requestHistory))
+          serializeHistoryForPersist(requestHistory)
         );
       } catch (e) {
         console.error("保存请求历史失败:", e);
@@ -77,7 +177,7 @@
     try {
       GM_setValue(
         "apiRequestHistory",
-        JSON.stringify(serializeHistoryForPersist(requestHistory))
+        serializeHistoryForPersist(requestHistory)
       );
     } catch (e) {
       console.error("保存请求历史失败:", e);
@@ -179,11 +279,14 @@
     if (reqEnc || respEnc) {
       const lock = doc.createElement("span");
       const decryptable = canDecryptForUrl(request.url);
+      const autoDecryptOff = decryptable && !isAutoDecryptEnabled();
       lock.className = "enc-tag" + (decryptable ? " decrypted" : "");
       lock.textContent = "🔒";
-      lock.title = decryptable
-        ? "含加密字段（打开详情可解密）"
-        : "含加密字段（该环境未配置私钥）";
+      lock.title = !decryptable
+        ? "含加密字段（该环境未配置私钥）"
+        : autoDecryptOff
+        ? "含加密字段（已关闭自动解密，可在设置中开启）"
+        : "含加密字段（打开详情可解密）";
       item.appendChild(lock);
     }
 
@@ -225,7 +328,7 @@
     return item;
   }
 
-  // 更新列表顶部计数（总条数 / 当前展示条数）
+  // 更新列表顶部计数（列表展示上限已与历史容量一致，直接显示总数）
   function updateRequestCounter() {
     if (!monitorWindow || monitorWindow.closed) return;
     const counter = monitorWindow.document.getElementById("req-counter");

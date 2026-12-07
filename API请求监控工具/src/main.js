@@ -3,6 +3,7 @@
   function clearHistory() {
     requestHistory = [];
     consoleLogs = []; // 清空控制台日志
+    pendingConsoleLogs = []; // 丢弃尚未渲染的日志，避免清空后又冒出来
 
     // 立即清除落盘历史并取消 pending debounce
     persistRequestHistoryNow("[]");

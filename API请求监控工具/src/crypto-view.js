@@ -49,12 +49,21 @@
   }
 
   // body 是否含加密字段（对象递归 + 文本关键字兜底）
+  // 注意：对象只做递归遍历，不再兜底 JSON.stringify 整棵对象——
+  // 列表每项渲染与详情重建都会调用本函数，大对象全量美化序列化会明显卡顿。
   function bodyHasEncFields(body) {
     if (body == null) return false;
     if (typeof body === "object") {
       let found = false;
       const walk = (value, level) => {
-        if (found || level > 14 || value == null || typeof value !== "object") return;
+        if (found || level > 14 || value == null) return;
+        if (typeof value === "string") {
+          // 兼容「JSON 被当作字符串字段」的报文：只对字符串做关键字检测，
+          // 不整棵对象 JSON.stringify（大对象全量序列化是列表渲染的主要卡顿点）。
+          if (textHasEncKeyword(value)) found = true;
+          return;
+        }
+        if (typeof value !== "object") return;
         if (Array.isArray(value)) {
           value.forEach((item) => walk(item, level + 1));
           return;
@@ -65,8 +74,7 @@
         });
       };
       walk(body, 0);
-      if (found) return true;
-      return textHasEncKeyword(bodyToText(body));
+      return found;
     }
     return textHasEncKeyword(bodyToText(body));
   }
@@ -82,14 +90,19 @@
       return { ok: false, error: "不是加密信封（缺少 version/timestamp/encKey/nonce/encData）" };
     }
     const useEnv = env || currentCryptoEnv();
-    const signers = options && options.manual
+    const manual = !!(options && options.manual);
+    const signers = manual
       ? listConfiguredSigners(useEnv)
       : listAvailableSigners(useEnv);
     if (!signers.length) {
-      return {
-        ok: false,
-        error: "没有可用的私钥（" + describeSigners(useEnv) + "）",
-      };
+      const hasKeys = listConfiguredSigners(useEnv).length > 0;
+      // 区分「私钥未配置 / 格式错误」与「只是关闭了自动解密」，
+      // 否则明明配置了私钥却提示“没有可用的私钥”，排查时非常误导。
+      const message =
+        !manual && hasKeys
+          ? "已关闭「自动解密」：请在设置中开启，或使用加解密工具手动解密"
+          : "没有可用的私钥（" + describeSigners(useEnv) + "）";
+      return { ok: false, error: message, autoDecryptOff: !manual && hasKeys };
     }
     // 多把私钥依次尝试：站点环境与密钥环境不一定一致
     const picked = createSessionWithAnyKey(obj, signers);
@@ -374,33 +387,100 @@
 
     const reqBody = requestInfo.requestBody;
     const respBody = requestInfo.responseBody;
+
+    // 明文缓存：按「body 引用」失效。响应体异步补全时 requestInfo.responseBody
+    // 会被替换为新对象，引用变化即重新解密；否则重复打开详情/重建 UI 不再重跑
+    // RSA(80~500ms) + AES-GCM(约 1.2ms/KB)。
+    const cache = requestInfo._decryptCache;
+    const cacheValid =
+      cache &&
+      cache.reqBody === reqBody &&
+      cache.respBody === respBody &&
+      cache.configVersion === decryptConfigVersion;
+    if (cacheValid) {
+      result.session = cache.session;
+      result.signer = cache.signer;
+      result.request = cache.request;
+      result.response = cache.response;
+      return result;
+    }
+
     const reqHasEnc = bodyHasEncFields(reqBody);
     const respHasEnc = bodyHasEncFields(respBody);
+    const nextCache = {
+      reqBody: reqBody,
+      respBody: respBody,
+      configVersion: decryptConfigVersion,
+      session: null,
+      signer: null,
+      request: { ok: false },
+      response: { ok: false },
+    };
 
-    // 1) 请求体：优先用已保存的明文（历史记录），否则现场解信封
+    // 会话密钥跨「响应体变化」复用：慢接口常见「详情已打开 → 响应体才到达」，
+    // 此时上面的 body 引用缓存会失效，但请求信封没变，不必再跑一次 RSA。
+    const prevSession = requestInfo._decryptSession;
+    if (
+      prevSession &&
+      prevSession.configVersion === decryptConfigVersion &&
+      prevSession.reqBody === reqBody
+    ) {
+      result.session = prevSession.session;
+      result.signer = prevSession.signer;
+      nextCache.session = prevSession.session;
+      nextCache.signer = prevSession.signer;
+    }
+
+    // 1) 请求体：有已保存明文时优先使用；若同时缺少会话密钥（如历史记录），
+    //    仍尝试解一次信封以恢复会话，失败则退回已保存明文。
     if (reqHasEnc) {
-      const r = decryptRequestBody(reqBody, env);
-      if (r.ok) {
-        result.request = {
-          ok: true,
-          plain: r.plainObject != null ? r.plainObject : r.plain,
-        };
-        result.session = r.session;
-        result.signer = r.signer; // 实际生效的密钥组
-      } else {
-        result.request = { ok: false, error: r.error };
+      const needSession = !result.session;
+      if (requestInfo.requestBodyPlain == null || needSession) {
+        const r = decryptRequestBody(reqBody, env);
+        if (r.ok) {
+          const plain = r.plainObject != null ? r.plainObject : r.plain;
+          result.request = { ok: true, plain: plain };
+          result.session = r.session;
+          result.signer = r.signer; // 实际生效的密钥组
+          // 明文随历史落盘（serializeHistoryForPersist 已支持这两个字段），
+          // 刷新页面后无需会话密钥也能查看。
+          requestInfo.requestBodyPlain = plain;
+          requestInfo._decryptSession = {
+            configVersion: decryptConfigVersion,
+            reqBody: reqBody,
+            session: r.session,
+            signer: r.signer,
+          };
+          nextCache.session = r.session;
+          nextCache.signer = r.signer;
+        } else if (requestInfo.requestBodyPlain == null) {
+          result.request = { ok: false, error: r.error };
+          if (r.autoDecryptOff) result.request.autoDecryptOff = true;
+        }
       }
+      if (requestInfo.requestBodyPlain != null && !result.request.ok) {
+        // 解不出会话但有历史明文：至少让用户能看到明文
+        result.request = { ok: true, plain: requestInfo.requestBodyPlain };
+      }
+      nextCache.request = result.request;
     }
 
     // 2) 响应体
     if (respHasEnc) {
       if (requestInfo.responseBodyPlain != null) {
         result.response = { ok: true, plain: requestInfo.responseBodyPlain };
+        nextCache.response = result.response;
       } else if (!listAvailableSigners(env).length) {
+        // 私钥可用但开关关闭时，给出准确原因，不要报“没有私钥”
+        const hasKeys = listConfiguredSigners(env).length > 0;
         result.response = {
           ok: false,
-          error: "没有可用的私钥（" + describeSigners(env) + "）",
+          autoDecryptOff: hasKeys,
+          error: hasKeys
+            ? "已关闭「自动解密」：请在设置中开启，或使用加解密工具手动解密"
+            : "没有可用的私钥（" + describeSigners(env) + "）",
         };
+        nextCache.response = result.response;
       } else if (!result.session) {
         // 响应必须复用请求的会话密钥；请求解不开时，响应必然解不开
         result.response = {
@@ -411,18 +491,29 @@
             "当前请求体未能解出会话密钥" +
             (result.request.error ? "（原因：" + result.request.error + "）" : ""),
         };
+        nextCache.response = result.response;
       } else {
         const r = decryptResponseBody(respBody, result.session);
         if (r.ok) {
-          result.response = {
-            ok: true,
-            plain: r.plainObject != null ? r.plainObject : r.plain,
-          };
+          const plain = r.plainObject != null ? r.plainObject : r.plain;
+          result.response = { ok: true, plain: plain };
+          requestInfo.responseBodyPlain = plain;
+          nextCache.response = result.response;
         } else {
           result.response = { ok: false, error: r.error };
+          nextCache.response = result.response;
         }
       }
     }
 
+    requestInfo._decryptCache = nextCache;
+    // 解出明文后触发一次 debounce 落盘，保证「刷新页面后仍能看到明文」
+    if (result.request.ok || result.response.ok) {
+      try {
+        schedulePersistRequestHistory();
+      } catch (e) {
+        /* list.js 未加载时忽略（正常运行时已加载） */
+      }
+    }
     return result;
   }

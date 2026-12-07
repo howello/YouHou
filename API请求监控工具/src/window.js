@@ -7,6 +7,37 @@
   let statusIcon = null;
 
 
+  // 状态图标位置：按域名保存，刷新/重开后保持用户拖到的位置
+  function getStatusIconPositionKey() {
+    return "apiMonitorIconPos_" + getDomainKey();
+  }
+
+  function loadStatusIconPosition() {
+    try {
+      const raw = GM_getValue(getStatusIconPositionKey(), "");
+      if (!raw) return null;
+      const pos = typeof raw === "string" ? JSON.parse(raw) : raw;
+      if (!pos || typeof pos.left !== "number" || typeof pos.top !== "number") return null;
+      // 视口变化后把图标收回可见范围
+      const maxLeft = Math.max(0, (window.innerWidth || 0) - 48);
+      const maxTop = Math.max(0, (window.innerHeight || 0) - 48);
+      return {
+        left: Math.min(Math.max(0, pos.left), maxLeft),
+        top: Math.min(Math.max(0, pos.top), maxTop),
+      };
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function saveStatusIconPosition(left, top) {
+    try {
+      GM_setValue(getStatusIconPositionKey(), JSON.stringify({ left: left, top: top }));
+    } catch (e) {
+      /* 位置保存失败不影响使用 */
+    }
+  }
+
   // 更新状态图标视觉效果
   function updateStatusIconVisuals() {
     if (!statusIcon) return;
@@ -34,8 +65,15 @@
     statusIcon = document.createElement("div");
     statusIcon.id = "api-monitor-status-icon";
     statusIcon.style.position = "fixed";
-    statusIcon.style.top = "100px";
-    statusIcon.style.right = "20px";
+    // 恢复上次拖动后的位置（按域名保存）
+    const savedPos = loadStatusIconPosition();
+    if (savedPos) {
+      statusIcon.style.left = savedPos.left + "px";
+      statusIcon.style.top = savedPos.top + "px";
+    } else {
+      statusIcon.style.top = "100px";
+      statusIcon.style.right = "20px";
+    }
     statusIcon.style.width = "40px";
     statusIcon.style.height = "40px";
     statusIcon.style.borderRadius = "50%";
@@ -79,8 +117,15 @@
     statusIcon._animationStyleSheet = styleSheet;
     statusIcon.innerHTML = "📡";
 
-    // 添加点击事件
-    statusIcon.addEventListener("click", function () {
+    // 添加点击事件（拖动刚结束时忽略这次 click，避免拖完位置就切换监控）
+    let lastStatusIconDragAt = 0;
+    statusIcon.addEventListener("click", function (e) {
+      if (lastStatusIconDragAt && Date.now() - lastStatusIconDragAt < 300) {
+        lastStatusIconDragAt = 0;
+        e.stopPropagation();
+        e.preventDefault();
+        return;
+      }
       if (!isMonitoring) {
         toggleMonitoring();
       } else {
@@ -96,10 +141,16 @@
 
     // 实现拖动功能
     let isDragging = false;
+    let dragMoved = false;
+    let startX = 0;
+    let startY = 0;
     let offsetX, offsetY;
 
     statusIcon.addEventListener("mousedown", function (e) {
       isDragging = true;
+      dragMoved = false;
+      startX = e.clientX;
+      startY = e.clientY;
       const rect = statusIcon.getBoundingClientRect();
       offsetX = e.clientX - rect.left;
       offsetY = e.clientY - rect.top;
@@ -109,21 +160,33 @@
     });
 
     document.addEventListener("mousemove", function (e) {
-      if (isDragging) {
-        const x = e.clientX - offsetX;
-        const y = e.clientY - offsetY;
-        statusIcon.style.left = x + "px";
-        statusIcon.style.top = y + "px";
-        statusIcon.style.transform = "none"; // 移除居中变换
+      if (!isDragging) return;
+      // 超过 4px 才算拖动；轻微抖动仍按点击处理
+      if (!dragMoved) {
+        if (Math.abs(e.clientX - startX) < 4 && Math.abs(e.clientY - startY) < 4) {
+          return;
+        }
+        dragMoved = true;
       }
+      const x = e.clientX - offsetX;
+      const y = e.clientY - offsetY;
+      // 同时设置 left/top 时清除 right，否则 right 与 left 同时生效会拉宽/错位
+      statusIcon.style.left = x + "px";
+      statusIcon.style.top = y + "px";
+      statusIcon.style.right = "auto";
+      statusIcon.style.transform = "none"; // 移除居中变换
     });
 
     document.addEventListener("mouseup", function () {
-      if (isDragging) {
-        isDragging = false;
-        statusIcon.style.cursor = "move";
-        // 恢复呼吸动画
-        statusIcon.removeAttribute("data-dragging");
+      if (!isDragging) return;
+      isDragging = false;
+      statusIcon.style.cursor = "move";
+      // 恢复呼吸动画
+      statusIcon.removeAttribute("data-dragging");
+      if (dragMoved) {
+        lastStatusIconDragAt = Date.now();
+        const rect = statusIcon.getBoundingClientRect();
+        saveStatusIconPosition(Math.round(rect.left), Math.round(rect.top));
       }
     });
 
@@ -464,6 +527,8 @@
         closeWindowBtn.addEventListener("click", () => {
           monitorWindow.close();
           monitorWindow = null;
+          // 详情状态随之失效
+          detailViewState = null;
           // 停止监控
           if (isMonitoring) {
             toggleMonitoring();
@@ -639,13 +704,7 @@
     // 监听窗口关闭事件：仅释放引用，不在这里停监控
     // （窗口关闭不应停止网络拦截；监控开关由菜单控制）
     monitorWindow.addEventListener("beforeunload", () => {
-      if (monitorWindow) {
-        try {
-          monitorWindow = null;
-        } catch (e) {
-          /* ignore */
-        }
-      }
+      detailViewState = null;
       currentlyOpenRequestId = null;
     });
 

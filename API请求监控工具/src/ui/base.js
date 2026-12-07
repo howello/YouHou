@@ -1,3 +1,7 @@
+  // 控制台筛选状态（增量渲染与全量过滤共用；提前声明避免 TDZ）
+  let consoleFilterType = "all";
+  let consoleSearchText = "";
+
   // 打开/关闭请求详情抽屉（从右向左）
   function openDetailDrawer() {
     if (!monitorWindow || monitorWindow.closed) return;
@@ -8,6 +12,8 @@
   }
 
   function closeDetailDrawer() {
+    // 关闭时丢弃详情渲染状态，避免之后对已关闭的抽屉做局部刷新
+    detailViewState = null;
     if (!monitorWindow || monitorWindow.closed) {
       currentlyOpenRequestId = null;
       return;
@@ -539,22 +545,57 @@
     return logElement;
   }
 
-  // 增量追加一条控制台日志（超 CONSOLE_VIEW_MAX 删最旧）
-  function appendConsoleLogEntry(log) {
+  // 增量追加控制台日志（批量；超 CONSOLE_VIEW_MAX 删最旧）
+  // 仅过滤新插入的节点，且只有用户本来就停在底部时才自动滚动，
+  // 避免高频日志页面 O(n²) 过滤 + 上翻查看时被不断拉回底部。
+  function appendConsoleLogEntries(logs) {
     if (typeof monitorWindow === "undefined" || !monitorWindow || monitorWindow.closed) {
       return;
     }
-
     const consolePanel = monitorWindow.document.getElementById("console-logs");
-    if (!consolePanel) return;
+    if (!consolePanel || !logs || !logs.length) return;
 
-    const entry = buildConsoleLogElement(log);
-    consolePanel.appendChild(entry);
+    const nearBottom =
+      consolePanel.scrollHeight - consolePanel.scrollTop - consolePanel.clientHeight < 40;
+    const totalEl = monitorWindow.document.getElementById("console-total");
+
+    logs.forEach((log) => {
+      const entry = buildConsoleLogElement(log);
+      consolePanel.appendChild(entry);
+      if (!consoleRowMatchesFilter(entry)) entry.style.display = "none";
+    });
     while (consolePanel.children.length > CONSOLE_VIEW_MAX) {
       consolePanel.removeChild(consolePanel.firstChild);
     }
-    applyConsoleFilter();
-    consolePanel.scrollTop = consolePanel.scrollHeight;
+    updateConsoleTotal(totalEl, consolePanel);
+    if (nearBottom) consolePanel.scrollTop = consolePanel.scrollHeight;
+  }
+
+  // 单条控制台日志是否命中当前筛选（供增量渲染使用）
+  function consoleRowMatchesFilter(row) {
+    const type = (row.className.match(/console-log\s+(\w+)/) || [])[1] || "log";
+    let typeOk = consoleFilterType === "all";
+    if (!typeOk) {
+      if (consoleFilterType === "error") typeOk = type === "error";
+      else if (consoleFilterType === "warn") typeOk = type === "warn";
+      else if (consoleFilterType === "info") typeOk = type === "info";
+      else if (consoleFilterType === "log") typeOk = type === "log";
+    }
+    const q = consoleSearchText.trim().toLowerCase();
+    const textOk = !q || (row.textContent || "").toLowerCase().indexOf(q) !== -1;
+    return typeOk && textOk;
+  }
+
+  // 更新控制台计数文案
+  function updateConsoleTotal(totalEl, consolePanel) {
+    if (!totalEl) return;
+    const rows = consolePanel.children.length;
+    let shown = 0;
+    Array.prototype.forEach.call(consolePanel.children, (row) => {
+      if (row.style.display !== "none") shown++;
+    });
+    const filtered = consoleSearchText.trim() || consoleFilterType !== "all";
+    totalEl.textContent = filtered ? "匹配 " + shown + " / " + rows : "共 " + rows + " 条";
   }
 
   // 全量重建控制台日志显示（切换 Tab / 清空历史时使用）
@@ -567,6 +608,9 @@
     if (!consolePanel) return;
 
     consolePanel.innerHTML = "";
+    // 全量重建已包含内存里的全部日志（含尚未渲染的批次），
+    // 清空待渲染缓冲，避免随后的批量追加产生重复行。
+    pendingConsoleLogs = [];
     const recentLogs = consoleLogs.slice(-CONSOLE_VIEW_MAX);
     recentLogs.forEach((log) => {
       consolePanel.appendChild(buildConsoleLogElement(log));
@@ -576,9 +620,6 @@
   }
 
   // 控制台筛选：类型 + 关键字（作用于已渲染的 DOM，避免重建）
-  let consoleFilterType = "all";
-  let consoleSearchText = "";
-
   function applyConsoleFilter() {
     if (!monitorWindow || monitorWindow.closed) return;
     const doc = monitorWindow.document;
@@ -586,25 +627,10 @@
     if (!logs) return;
     const totalEl = doc.getElementById("console-total");
     const rows = Array.prototype.slice.call(logs.children);
-    let shown = 0;
-    const q = consoleSearchText.trim().toLowerCase();
     rows.forEach((row) => {
-      const type = (row.className.match(/console-log\s+(\w+)/) || [])[1] || "log";
-      let typeOk = consoleFilterType === "all";
-      if (!typeOk) {
-        if (consoleFilterType === "error") typeOk = type === "error";
-        else if (consoleFilterType === "warn") typeOk = type === "warn";
-        else if (consoleFilterType === "info") typeOk = type === "info";
-        else if (consoleFilterType === "log") typeOk = type === "log";
-      }
-      const textOk = !q || (row.textContent || "").toLowerCase().indexOf(q) !== -1;
-      const hit = typeOk && textOk;
-      row.style.display = hit ? "" : "none";
-      if (hit) shown++;
+      row.style.display = consoleRowMatchesFilter(row) ? "" : "none";
     });
-    if (totalEl) {
-      totalEl.textContent = q || consoleFilterType !== "all" ? "匹配 " + shown + " / " + rows.length : "共 " + rows.length + " 条";
-    }
+    updateConsoleTotal(totalEl, logs);
   }
 
   // 获取当前域名的唯一标识

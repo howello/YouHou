@@ -60,162 +60,56 @@
       consoleLogs.shift();
     }
 
-    // 增量追加显示（仅在 monitorWindow 可用时更新；全量重建见 updateConsoleLogs）
+    // 增量追加显示：先入缓冲，按帧级批量追加（仅当监控窗口可用）。
+    // 原实现每条日志一个 setTimeout + 一次全量 applyConsoleFilter，日志密集时 O(n²)。
     try {
       if (typeof monitorWindow !== "undefined" && monitorWindow && !monitorWindow.closed) {
-        setTimeout(() => {
-          appendConsoleLogEntry({ type, timestamp, content });
-        }, 0);
+        pendingConsoleLogs.push({ type, timestamp, content });
+        if (pendingConsoleLogs.length > CONSOLE_MEM_MAX) {
+          pendingConsoleLogs = pendingConsoleLogs.slice(-CONSOLE_MEM_MAX);
+        }
+        if (!consoleFlushScheduled) {
+          consoleFlushScheduled = true;
+          setTimeout(flushPendingConsoleLogs, CONSOLE_FLUSH_DELAY_MS);
+        }
       }
     } catch (e) {
     }
   }
 
+  // 批量追加待渲染的控制台日志（由 addConsoleLog 调度）
+  function flushPendingConsoleLogs() {
+    consoleFlushScheduled = false;
+    if (!pendingConsoleLogs.length) return;
+    if (typeof monitorWindow === "undefined" || !monitorWindow || monitorWindow.closed) {
+      pendingConsoleLogs = [];
+      return;
+    }
+    const panel = monitorWindow.document.getElementById("console-logs");
+    if (!panel) {
+      pendingConsoleLogs = [];
+      return;
+    }
+    const batch = pendingConsoleLogs;
+    pendingConsoleLogs = [];
+    appendConsoleLogEntries(batch);
+  }
+
   // 立即拦截控制台方法，确保从页面加载开始就能捕获所有日志
+  // 按 CONSOLE_INTERCEPT_METHODS 统一包装：只处理当前环境真实存在的方法，
+  // 不再逐个手写 if 判断（原实现漏了 trace 的兜底，且 table/time 等永远拦不到）。
   (function interceptConsoleMethods() {
-    console.log = function (...args) {
-      addConsoleLog("log", ...args);
-      originalConsole.log.apply(console, args);
-    };
-
-    console.error = function (...args) {
-      addConsoleLog("error", ...args);
-      originalConsole.error.apply(console, args);
-    };
-
-    console.warn = function (...args) {
-      addConsoleLog("warn", ...args);
-      originalConsole.warn.apply(console, args);
-    };
-
-    console.info = function (...args) {
-      addConsoleLog("info", ...args);
-      originalConsole.info.apply(console, args);
-    };
-
-    console.debug = function (...args) {
-      addConsoleLog("debug", ...args);
-      originalConsole.debug.apply(console, args);
-    };
-
-    // 拦截 trace 方法以捕获堆栈跟踪
-    console.trace = function (...args) {
-      addConsoleLog("trace", ...args);
-      originalConsole.trace.apply(console, args);
-    };
-
-    // 拦截其他控制台方法
-    if (originalConsole.table) {
-      console.table = function (...args) {
-        addConsoleLog("table", ...args);
-        originalConsole.table.apply(console, args);
+    CONSOLE_INTERCEPT_METHODS.forEach((method) => {
+      const original = originalConsole[method];
+      if (typeof original !== "function") return;
+      console[method] = function (...args) {
+        // console.assert 只在断言失败时输出，成功时保持静默
+        if (method !== "assert" || !args[0]) {
+          addConsoleLog(method, ...args);
+        }
+        original.apply(console, args);
       };
-    }
-
-    if (originalConsole.time) {
-      console.time = function (...args) {
-        addConsoleLog("time", ...args);
-        originalConsole.time.apply(console, args);
-      };
-    }
-
-    if (originalConsole.timeEnd) {
-      console.timeEnd = function (...args) {
-        addConsoleLog("timeEnd", ...args);
-        originalConsole.timeEnd.apply(console, args);
-      };
-    }
-
-    if (originalConsole.timeLog) {
-      console.timeLog = function (...args) {
-        addConsoleLog("timeLog", ...args);
-        originalConsole.timeLog.apply(console, args);
-      };
-    }
-
-    if (originalConsole.count) {
-      console.count = function (...args) {
-        addConsoleLog("count", ...args);
-        originalConsole.count.apply(console, args);
-      };
-    }
-
-    if (originalConsole.countReset) {
-      console.countReset = function (...args) {
-        addConsoleLog("countReset", ...args);
-        originalConsole.countReset.apply(console, args);
-      };
-    }
-
-    if (originalConsole.group) {
-      console.group = function (...args) {
-        addConsoleLog("group", ...args);
-        originalConsole.group.apply(console, args);
-      };
-    }
-
-    if (originalConsole.groupCollapsed) {
-      console.groupCollapsed = function (...args) {
-        addConsoleLog("groupCollapsed", ...args);
-        originalConsole.groupCollapsed.apply(console, args);
-      };
-    }
-
-    if (originalConsole.groupEnd) {
-      console.groupEnd = function (...args) {
-        addConsoleLog("groupEnd", ...args);
-        originalConsole.groupEnd.apply(console, args);
-      };
-    }
-
-    if (originalConsole.clear) {
-      console.clear = function (...args) {
-        addConsoleLog("clear", ...args);
-        originalConsole.clear.apply(console, args);
-      };
-    }
-
-    if (originalConsole.assert) {
-      console.assert = function (...args) {
-        addConsoleLog("assert", ...args);
-        originalConsole.assert.apply(console, args);
-      };
-    }
-
-    if (originalConsole.dir) {
-      console.dir = function (...args) {
-        addConsoleLog("dir", ...args);
-        originalConsole.dir.apply(console, args);
-      };
-    }
-
-    if (originalConsole.dirxml) {
-      console.dirxml = function (...args) {
-        addConsoleLog("dirxml", ...args);
-        originalConsole.dirxml.apply(console, args);
-      };
-    }
-
-    if (originalConsole.profile) {
-      console.profile = function (...args) {
-        addConsoleLog("profile", ...args);
-        originalConsole.profile.apply(console, args);
-      };
-    }
-
-    if (originalConsole.profileEnd) {
-      console.profileEnd = function (...args) {
-        addConsoleLog("profileEnd", ...args);
-        originalConsole.profileEnd.apply(console, args);
-      };
-    }
-
-    if (originalConsole.timeStamp) {
-      console.timeStamp = function (...args) {
-        addConsoleLog("timeStamp", ...args);
-        originalConsole.timeStamp.apply(console, args);
-      };
-    }
+    });
   })();
 
   // 注入脚本以捕获页面主上下文（Main World）的控制台日志
@@ -228,13 +122,12 @@
           if (window.__api_monitor_intercepted) return;
           window.__api_monitor_intercepted = true;
           
-          const originalConsole = {
-            log: console.log,
-            error: console.error,
-            warn: console.warn,
-            info: console.info,
-            debug: console.debug
-          };
+          // 与用户脚本侧共用同一份方法清单，避免两边拦截范围不一致
+          const METHODS = ${JSON.stringify(CONSOLE_INTERCEPT_METHODS)};
+          const originalConsole = {};
+          METHODS.forEach(function (m) {
+            if (typeof console[m] === "function") originalConsole[m] = console[m];
+          });
 
           // 格式化参数为字符串，处理循环引用和Error对象
           function formatArgs(args) {
@@ -271,43 +164,37 @@
           }
 
           // 拦截指定的控制台方法
+          // 只有 error / warn 才采集调用栈：每条日志都 new Error() 会明显拖慢
+          // 高频日志页面，而普通 log/info/debug 的栈大多没有排查价值。
+          const STACK_METHODS = { error: 1, warn: 1, assert: 1 };
           function intercept(type) {
             if (!originalConsole[type]) return;
             console[type] = function(...args) {
               try {
-                // 格式化日志内容
-                let content = formatArgs(args);
-                
-                // 尝试获取堆栈信息并添加到日志中
-                try {
-                  const err = new Error();
-                  if (err.stack) {
-                    // stack format usually:
-                    // Error
-                    //    at console.warn (<anonymous>:...)
-                    //    at <user_code>
-                    const lines = err.stack.split('\\n');
-                    // Skip the first line (Error) and the second line (this interceptor function)
-                    // We want to show where the log actually happened
-                    if (lines.length > 2) {
-                       // Find the first line that is NOT from our interceptor code
-                       // Since this is an injected script, identifying "our" code might be tricky 
-                       // but generally simply skipping the top frames is enough.
-                       // We append the stack trace starting from the caller
-                       const callerStack = lines.slice(2).join('\\n');
-                       if (callerStack) {
-                         content += '\\n\\n[Stack Trace]\\n' + callerStack;
-                       }
+                // console.assert 只在断言失败时上报，成功时保持静默
+                if (type !== "assert" || !args[0]) {
+                  let content = formatArgs(args);
+                  if (STACK_METHODS[type]) {
+                    try {
+                      const err = new Error();
+                      if (err.stack) {
+                        const lines = err.stack.split('\\n');
+                        if (lines.length > 2) {
+                          const callerStack = lines.slice(2).join('\\n');
+                          if (callerStack) {
+                            content += '\\n\\n[Stack Trace]\\n' + callerStack;
+                          }
+                        }
+                      }
+                    } catch (stackErr) {
+                      // ignore stack capture errors
                     }
                   }
-                } catch (stackErr) {
-                  // ignore stack capture errors
+                  // 发送自定义事件给用户脚本
+                  window.dispatchEvent(new CustomEvent('api-monitor-console-log', {
+                    detail: { type, content }
+                  }));
                 }
-
-                // 发送自定义事件给用户脚本
-                window.dispatchEvent(new CustomEvent('api-monitor-console-log', {
-                  detail: { type, content }
-                }));
               } catch (e) {
                 // 忽略错误，防止破坏应用
               }
@@ -316,7 +203,7 @@
             };
           }
 
-          ['log', 'error', 'warn', 'info', 'debug'].forEach(intercept);
+          METHODS.forEach(intercept);
         })();
       `;
 

@@ -47,10 +47,15 @@
     }
   }
 
+  // 配置版本号：每次保存 +1。详情页的解密结果缓存用它判断“密钥/开关是否变了”，
+  // 避免用户改完配置后仍看到旧缓存里的解密失败。
+  let decryptConfigVersion = 0;
+
   function saveDecryptConfig(cfg) {
     const next = Object.assign({}, DEFAULT_DECRYPT_CONFIG, cfg || {});
     GM_setValue(DECRYPT_CONFIG_STORAGE_KEY, JSON.stringify(next));
     applyDecryptConfig(next);
+    decryptConfigVersion += 1;
     return next;
   }
 
@@ -172,16 +177,21 @@
     return out;
   }
 
+  // 「自动解密」开关（与「是否配置了私钥」分开判断，避免提示误导）
+  function isAutoDecryptEnabled() {
+    return getDecryptConfig().autoDecrypt !== false;
+  }
+
   // 详情页自动解密用：受「自动解密」开关约束
   function listAvailableSigners(preferredEnv) {
-    const cfg = getDecryptConfig();
-    if (!cfg.autoDecrypt) return [];
+    if (!isAutoDecryptEnabled()) return [];
     return listConfiguredSigners(preferredEnv);
   }
 
-  // 是否至少有一把可用私钥
+  // 是否至少有一把可用私钥（与自动解密开关无关：
+  // 开关关闭时私钥仍然存在，只是详情页不自动解密）
   function canDecryptForUrl(url) {
-    return listAvailableSigners(guessEnvByUrl(url)).length > 0;
+    return listConfiguredSigners(guessEnvByUrl(url)).length > 0;
   }
 
   // 兼容旧调用

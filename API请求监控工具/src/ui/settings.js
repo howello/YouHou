@@ -1,6 +1,19 @@
+  // 设置面板的 Esc 监听（跨多次打开共享引用，避免重复打开后残留）
+  let settingsEscHandler = null;
+
+  function removeSettingsEscHandler() {
+    if (settingsEscHandler) {
+      document.removeEventListener("keydown", settingsEscHandler);
+      settingsEscHandler = null;
+    }
+  }
+
   function openSettingsDialog() {
     const existing = document.getElementById("api-monitor-settings-overlay");
-    if (existing) existing.remove();
+    if (existing) {
+      removeSettingsEscHandler();
+      existing.remove();
+    }
 
     const cfg = getDecryptConfig();
     const keywords = getMonitorKeywords();
@@ -190,6 +203,15 @@
     const overlay = document.createElement("div");
     overlay.id = "api-monitor-settings-overlay";
 
+    // 统一关闭入口：所有关闭路径（× / 取消 / 保存 / 点遮罩 / Esc）都要
+    // 移除 keydown 监听，否则反复打开设置会不断累积闭包。
+    const closeSettings = () => {
+      // 已被其他路径关闭时不再动全局 Esc 监听（避免误删新打开面板的监听）
+      if (!overlay.parentNode) return;
+      removeSettingsEscHandler();
+      overlay.remove();
+    };
+
     const panel = document.createElement("div");
     panel.className = "api-settings-panel";
     panel.setAttribute("role", "dialog");
@@ -211,7 +233,7 @@
     closeBtn.type = "button";
     closeBtn.title = "关闭";
     closeBtn.textContent = "×";
-    closeBtn.onclick = () => overlay.remove();
+    closeBtn.onclick = () => closeSettings();
     head.appendChild(headText);
     head.appendChild(closeBtn);
     panel.appendChild(head);
@@ -612,7 +634,7 @@
     cancelBtn.type = "button";
     cancelBtn.className = "api-settings-btn ghost";
     cancelBtn.textContent = "取消";
-    cancelBtn.onclick = () => overlay.remove();
+    cancelBtn.onclick = () => closeSettings();
 
     // 局部 toast（错误提示用，替代 alert）
     function invalidToast(message) {
@@ -706,6 +728,9 @@
         pwCertNoSalt: fieldInputs.pwCertNoSalt.value.trim(),
       });
       saveDecryptConfig(next);
+      // 配置变了：清掉已打开详情的解密缓存并重新解密，
+      // 否则用户改完密钥/开关后仍看到旧结果。
+      refreshDetailAfterConfigChange();
 
       // 局部 toast 替代 alert，避免打断
       const toast = document.createElement("div");
@@ -717,7 +742,7 @@
         toast.classList.remove("show");
         setTimeout(() => toast.remove(), 250);
       }, 1200);
-      setTimeout(() => overlay.remove(), 260);
+      setTimeout(() => closeSettings(), 260);
     };
 
     btnWrap.appendChild(cancelBtn);
@@ -728,18 +753,13 @@
 
     overlay.appendChild(panel);
     overlay.addEventListener("click", (e) => {
-      if (e.target === overlay) overlay.remove();
+      if (e.target === overlay) closeSettings();
     });
-    document.addEventListener(
-      "keydown",
-      function onEsc(e) {
-        if (e.key === "Escape") {
-          overlay.remove();
-          document.removeEventListener("keydown", onEsc);
-        }
-      },
-      { once: false }
-    );
+    removeSettingsEscHandler();
+    settingsEscHandler = function (e) {
+      if (e.key === "Escape") closeSettings();
+    };
+    document.addEventListener("keydown", settingsEscHandler);
     document.documentElement.appendChild(overlay);
     setTimeout(() => keywordsInput.focus(), 30);
   }

@@ -905,6 +905,9 @@
         }
       } else if (dec && dec.noSession) {
         typeBadgeSlot.appendChild(createDetailBadge(doc, "缺少会话密钥", "failed"));
+      } else if (dec && dec.autoDecryptOff) {
+        // autoDecryptOff 同时带 error 文案，必须优先于通用「解密失败」
+        typeBadgeSlot.appendChild(createDetailBadge(doc, "已关闭自动解密", "encrypted"));
       } else if (dec && dec.error) {
         typeBadgeSlot.appendChild(createDetailBadge(doc, "解密失败", "failed"));
       } else if (!canDecryptForUrl(options.url || window.location.href)) {
@@ -1122,7 +1125,9 @@
       if (hasEnc && !hasPlain && dec && dec.error) {
         const note = doc.createElement("div");
         note.className = "detail-decrypt-error";
-        note.textContent = "解密未成功：" + dec.error;
+        note.textContent = dec.autoDecryptOff
+          ? dec.error
+          : "解密未成功：" + dec.error;
         bodyWrap.appendChild(note);
       }
     }
@@ -1216,12 +1221,13 @@
   }
 
   // 详情标签栏（概览标签之间切换；同一请求内保持）
+  // 返回的 bar 上挂 `_apiMonButtons`，供局部刷新时更新 hint / dot。
   function buildDetailTabs(doc, items, activeId) {
     const bar = doc.createElement("div");
     bar.className = "detail-tabbar";
     const buttons = {};
     const targetId = activeId || (items[0] && items[0].id);
-    items.forEach((item, index) => {
+    items.forEach((item) => {
       const btn = doc.createElement("button");
       btn.className = "detail-tab" + (item.id === targetId ? " active" : "");
       const label = doc.createElement("span");
@@ -1249,7 +1255,56 @@
       bar.appendChild(btn);
       buttons[item.id] = btn;
     });
+    bar._apiMonButtons = buttons;
     return bar;
+  }
+
+  // 更新单个标签按钮的 hint / dot（局部刷新用）
+  function updateDetailTabButton(btn, hint, showDot) {
+    if (!btn) return;
+    let hintEl = btn.querySelector(".tab-count");
+    if (hint) {
+      if (!hintEl) {
+        hintEl = btn.ownerDocument.createElement("span");
+        hintEl.className = "tab-count";
+        btn.appendChild(hintEl);
+      }
+      hintEl.textContent = hint;
+    } else if (hintEl && hintEl.parentNode) {
+      hintEl.parentNode.removeChild(hintEl);
+    }
+    let dotEl = btn.querySelector(".tab-dot");
+    if (showDot && !dotEl) {
+      dotEl = btn.ownerDocument.createElement("span");
+      dotEl.className = "tab-dot";
+      btn.appendChild(dotEl);
+    } else if (!showDot && dotEl && dotEl.parentNode) {
+      dotEl.parentNode.removeChild(dotEl);
+    }
+  }
+
+  // 详情底部提示文案（初次渲染与局部刷新共用）
+  function buildDetailFootnoteText(reqEnc, respEnc, reqDecrypt, respDecrypt, sessionState) {
+    const hints = [];
+    hints.push("↑/↓ 切换请求，Esc 关闭");
+    if (reqEnc || respEnc) {
+      // 优先级：已解密 > 关闭自动解密 > 私钥问题 > 缺会话密钥 > 其它失败
+      const keyProblem =
+        (reqDecrypt.error && /私钥|配对/.test(reqDecrypt.error)) ||
+        (respDecrypt.error && /私钥|配对/.test(respDecrypt.error));
+      if (reqDecrypt.ok || respDecrypt.ok) {
+        hints.push("点「加密」可查看原始密文，点「美化」切换树形视图");
+      } else if (reqDecrypt.autoDecryptOff || respDecrypt.autoDecryptOff) {
+        hints.push("已关闭「自动解密」：可在设置中开启，或使用「加解密工具」手动解密");
+      } else if (keyProblem) {
+        hints.push("私钥不可用：请在设置中粘贴当前环境对应的 RSA 私钥");
+      } else if (sessionState === "no-session") {
+        hints.push("响应解密需要该请求的会话密钥：请在页面发起请求前开启监控");
+      } else if (sessionState === "error" || reqDecrypt.error || respDecrypt.error) {
+        hints.push("解密未成功，原因见对应标签内的提示");
+      }
+    }
+    return hints.join(" · ");
   }
 
   // 详情 body 内容摘要（Tag / 字段数 / 大小），用于标签提示
@@ -1309,9 +1364,271 @@
     scrollRequestItemIntoView(target.id);
   }
 
+  // 详情抽屉的渲染状态（detailViewState 声明在 constants.js）：
+  // 仅用于「同一请求内容更新」时的局部刷新，关闭抽屉或切换请求时清空。
+
+  // 会话密钥状态（影响响应能否解密）
+  function computeSessionState(respEnc, respDecrypt) {
+    if (!respEnc) return "";
+    if (respDecrypt.ok) return "";
+    if (respDecrypt.noSession) return "no-session";
+    return "error";
+  }
+
+  // 请求体面板内容（首次渲染与局部刷新共用）
+  function buildRequestPaneContent(doc, request, reqDecrypt, pair) {
+    return createBodyCard(doc, "请求体", request.requestBody, {
+      emptyText: "该请求没有请求体",
+      decrypt: reqDecrypt,
+      // 实际生效的密钥组（多密钥自动识别）
+      signer: pair.signer,
+      url: request.url,
+      env: guessEnvByUrl(request.url),
+    });
+  }
+
+  // 响应体面板内容
+  function buildResponsePaneContent(doc, request, respDecrypt) {
+    return createBodyCard(doc, "响应体", request.responseBody, {
+      emptyText: "该请求没有响应体",
+      decrypt: respDecrypt,
+      url: request.url,
+    });
+  }
+
+  // Header 面板内容（请求头 + 响应头）
+  function buildHeaderPaneContent(doc, reqHeaders, respHeaders) {
+    const frag = doc.createDocumentFragment();
+    const headerCount =
+      Object.keys(reqHeaders).length + Object.keys(respHeaders).length;
+    if (headerCount === 0) {
+      const empty = doc.createElement("div");
+      empty.className = "detail-empty";
+      empty.textContent = "未采集到请求头/响应头";
+      frag.appendChild(empty);
+      return frag;
+    }
+
+    const reqCard = doc.createElement("div");
+    reqCard.className = "detail-card";
+    const reqHead = doc.createElement("div");
+    reqHead.className = "detail-card-head";
+    const reqTitle = doc.createElement("span");
+    reqTitle.className = "detail-card-title";
+    reqTitle.textContent = "请求头";
+    reqHead.appendChild(reqTitle);
+    reqHead.appendChild(
+      createDetailBadge(doc, String(Object.keys(reqHeaders).length) + " 项", "")
+    );
+    const reqBody = doc.createElement("div");
+    reqBody.className = "detail-card-body";
+    reqBody.appendChild(
+      createKeyValuePanel(doc, reqHeaders, { emptyText: "无请求头" })
+    );
+    reqCard.appendChild(reqHead);
+    reqCard.appendChild(reqBody);
+    frag.appendChild(reqCard);
+
+    const respCard = doc.createElement("div");
+    respCard.className = "detail-card";
+    respCard.style.marginTop = "12px";
+    const respHead = doc.createElement("div");
+    respHead.className = "detail-card-head";
+    const respTitle = doc.createElement("span");
+    respTitle.className = "detail-card-title";
+    respTitle.textContent = "响应头";
+    respHead.appendChild(respTitle);
+    respHead.appendChild(
+      createDetailBadge(doc, String(Object.keys(respHeaders).length) + " 项", "")
+    );
+    const respBody = doc.createElement("div");
+    respBody.className = "detail-card-body";
+    respBody.appendChild(
+      createKeyValuePanel(doc, respHeaders, { emptyText: "无响应头" })
+    );
+    respCard.appendChild(respHead);
+    respCard.appendChild(respBody);
+    frag.appendChild(respCard);
+    return frag;
+  }
+
+  // 工具栏标题区（标题 + 方法 + 状态徽章）
+  function fillDetailTitle(doc, titleWrap, request) {
+    titleWrap.innerHTML = "";
+    const titleEl = doc.createElement("span");
+    titleEl.className = "detail-toolbar-title";
+    titleEl.textContent = "请求详情";
+    titleWrap.appendChild(titleEl);
+
+    const methodTag = doc.createElement("span");
+    const methodUpper = String(request.method || "GET").toUpperCase();
+    methodTag.className = "detail-badge";
+    methodTag.textContent = methodUpper;
+    methodTag.style.background =
+      methodUpper === "GET"
+        ? "#e8f5e9"
+        : methodUpper === "POST"
+        ? "#e3f2fd"
+        : methodUpper === "DELETE"
+        ? "#fdecea"
+        : "#f1f5f9";
+    methodTag.style.color =
+      methodUpper === "GET"
+        ? "#2e7d32"
+        : methodUpper === "POST"
+        ? "#1565c0"
+        : methodUpper === "DELETE"
+        ? "#c62828"
+        : "#374151";
+    titleWrap.appendChild(methodTag);
+
+    if (request.status != null) {
+      const statusTag = doc.createElement("span");
+      statusTag.className = "detail-badge";
+      const tone = getStatusTone(request.status);
+      statusTag.textContent = String(request.status);
+      statusTag.style.background =
+        tone === "ok" ? "#e8f5e9" : tone === "warn" ? "#fff8e6" : tone === "err" ? "#fdecea" : "#eef2f7";
+      statusTag.style.color =
+        tone === "ok" ? "#2e7d32" : tone === "warn" ? "#a16207" : tone === "err" ? "#c62828" : "#64748b";
+      titleWrap.appendChild(statusTag);
+    }
+  }
+
+  // 同一请求的局部刷新：响应体异步到达 / 请求体延迟读取时调用。
+  // 只替换内容真正变化的区域，保留当前标签页、JSON 树展开状态与滚动位置，
+  // 也避免重复执行 RSA/GCM 解密（decryptPairOnDemand 内部已按 body 引用缓存）。
+  function refreshOpenRequestDetails(request) {
+    const state = detailViewState;
+    if (!state || state.requestId !== request.id) return false;
+    if (!monitorWindow || monitorWindow.closed) return false;
+    const detailPanel = monitorWindow.document.getElementById("api-detail-panel");
+    if (!detailPanel || !detailPanel.classList.contains("open")) return false;
+
+    const doc = monitorWindow.document;
+    // 每次刷新使用最新解密配置
+    applyDecryptConfig(getDecryptConfig());
+
+    const pair = decryptPairOnDemand(request);
+    const reqDecrypt = buildRequestBodyDecrypt(request, pair);
+    const respDecrypt = buildResponseBodyDecrypt(request, pair);
+    const reqHeaders = request.headers || {};
+    const respHeaders = request.responseHeaders || {};
+    const reqEnc = bodyHasEncFields(request.requestBody);
+    const respEnc = bodyHasEncFields(request.responseBody);
+    const headerCount =
+      Object.keys(reqHeaders).length + Object.keys(respHeaders).length;
+
+    const reqDesc = describeBody(reqDecrypt.ok ? reqDecrypt.plain : request.requestBody);
+    const respDesc = describeBody(respDecrypt.ok ? respDecrypt.plain : request.responseBody);
+
+    // body 引用变化（异步补全）或解密结果变化（改配置后重新解密）都要重建面板。
+    // 注意不能直接用 reqDecrypt 对象比较：未加密 body 时它是每次新建的
+    // `{ ok: false }`，用明文引用比较才稳定。
+    const reqPlainRef = reqDecrypt.ok ? reqDecrypt.plain : null;
+    const respPlainRef = respDecrypt.ok ? respDecrypt.plain : null;
+    const reqChanged =
+      state.reqBodyRef !== request.requestBody || state.reqPlainRef !== reqPlainRef;
+    const respChanged =
+      state.respBodyRef !== request.responseBody || state.respPlainRef !== respPlainRef;
+
+    // 请求体（如 Request.clone().text() 稍后到达）
+    if (reqChanged) {
+      state.reqPane.innerHTML = "";
+      state.reqPane.appendChild(
+        buildRequestPaneContent(doc, request, reqDecrypt, pair)
+      );
+      state.reqBodyRef = request.requestBody;
+      state.reqPlainRef = reqPlainRef;
+    }
+
+    // 响应体（最常见：响应头先上屏，body 稍后补全）
+    if (respChanged) {
+      state.respPane.innerHTML = "";
+      state.respPane.appendChild(
+        buildResponsePaneContent(doc, request, respDecrypt)
+      );
+      state.respBodyRef = request.responseBody;
+      state.respPlainRef = respPlainRef;
+    }
+
+    // Header
+    if (
+      state.reqHeadersRef !== reqHeaders ||
+      state.respHeadersRef !== respHeaders
+    ) {
+      state.headerPane.innerHTML = "";
+      state.headerPane.appendChild(
+        buildHeaderPaneContent(doc, reqHeaders, respHeaders)
+      );
+      state.reqHeadersRef = reqHeaders;
+      state.respHeadersRef = respHeaders;
+    }
+
+    // 标签提示 / 加密圆点
+    const buttons = state.tabBar._apiMonButtons || {};
+    updateDetailTabButton(buttons.request, reqDesc.hint, reqEnc);
+    updateDetailTabButton(buttons.response, respDesc.hint, respEnc);
+    updateDetailTabButton(
+      buttons.headers,
+      headerCount ? String(headerCount) : "",
+      false
+    );
+
+    // 概要卡
+    const nextSummary = buildRequestSummaryCard(doc, request, {
+      request: reqDecrypt,
+      response: respDecrypt,
+    });
+    if (state.summaryEl && state.summaryEl.parentNode) {
+      state.summaryEl.parentNode.replaceChild(nextSummary, state.summaryEl);
+    }
+    state.summaryEl = nextSummary;
+
+    // 工具栏状态徽章
+    if (state.titleWrap) fillDetailTitle(doc, state.titleWrap, request);
+
+    // 底部提示
+    const sessionState = computeSessionState(respEnc, respDecrypt);
+    if (state.footnoteEl) {
+      state.footnoteEl.textContent = buildDetailFootnoteText(
+        reqEnc,
+        respEnc,
+        reqDecrypt,
+        respDecrypt,
+        sessionState
+      );
+    }
+
+    // 更新「复制详情」使用的上下文（按钮闭包读取这里，避免复制到旧内容）
+    state.reqDecrypt = reqDecrypt;
+    state.respDecrypt = respDecrypt;
+    state.pair = pair;
+    if (state.copyAllBtn) {
+      state.copyAllBtn.title =
+        reqDecrypt.ok || respDecrypt.ok
+          ? "复制 URL、请求体（明文）、响应体（明文）与 Header"
+          : "复制 URL、请求体、响应体与 Header";
+    }
+    return true;
+  }
+
+  // 设置保存后调用：清掉打开中的请求解密缓存并重新渲染详情
+  function refreshDetailAfterConfigChange() {
+    if (currentlyOpenRequestId == null) return;
+    const info = requestHistory.find((r) => r.id === currentlyOpenRequestId);
+    if (!info) return;
+    info._decryptCache = null;
+    // 重新解密后明文缓存也应失效（密钥可能变了）
+    delete info.requestBodyPlain;
+    delete info.responseBodyPlain;
+    showRequestDetails(info, { force: true });
+  }
+
   // 显示请求详情（右侧抽屉，再次点击同一项不关闭）
   // 布局：固定工具栏 → 概要卡 → 视图标签（请求体/响应体/Header）
-  // options.force === true 时对同一请求也重建内容（异步补全 body 后刷新用）
+  // options.force === true：异步补全 body 后要求刷新同一请求。
+  //   优先局部刷新（保留标签页 / 树展开 / 滚动位置），仅在无法局部刷新时整块重建。
   function showRequestDetails(request, options) {
     options = options || {};
     if (!monitorWindow || monitorWindow.closed) {
@@ -1329,9 +1646,17 @@
       scrollRequestItemIntoView(request.id);
       return;
     }
+    // 同一项 + 要求刷新：先尝试局部刷新，成功就不破坏用户当前视图
+    if (sameRequest && options.force && refreshOpenRequestDetails(request)) {
+      scrollRequestItemIntoView(request.id);
+      return;
+    }
 
     currentlyOpenRequestId = request.id;
     if (!sameRequest) updateRequestList();
+
+    // 即将整块重建，旧渲染状态立即失效（避免渲染中途异常后局部刷新操作已卸载节点）
+    detailViewState = null;
 
     const doc = monitorWindow.document;
 
@@ -1358,12 +1683,7 @@
       Object.keys(reqHeaders).length + Object.keys(respHeaders).length;
 
     // 会话密钥状态（影响响应能否解密）
-    const sessionState = (() => {
-      if (!respEnc) return "";
-      if (respDecrypt.ok) return "";
-      if (respDecrypt.noSession) return "no-session";
-      return "error";
-    })();
+    const sessionState = computeSessionState(respEnc, respDecrypt);
 
     // 默认标签：响应体有内容时优先（加密接口主要看响应）；
     // 若两者都有加密字段，也优先响应体；请求体为空则退到响应体/Header
@@ -1376,76 +1696,15 @@
     // ---- 视图容器 ----
     const reqPane = doc.createElement("div");
     reqPane.className = "detail-pane" + (defaultTab === "request" ? " active" : "");
-    reqPane.appendChild(
-      createBodyCard(doc, "请求体", request.requestBody, {
-        emptyText: "该请求没有请求体",
-        decrypt: reqDecrypt,
-        // 实际生效的密钥组（多密钥自动识别）
-        signer: pair.signer,
-        url: request.url,
-        env: guessEnvByUrl(request.url),
-      })
-    );
+    reqPane.appendChild(buildRequestPaneContent(doc, request, reqDecrypt, pair));
 
     const respPane = doc.createElement("div");
     respPane.className = "detail-pane" + (defaultTab === "response" ? " active" : "");
-    respPane.appendChild(
-      createBodyCard(doc, "响应体", request.responseBody, {
-        emptyText: "该请求没有响应体",
-        decrypt: respDecrypt,
-        url: request.url,
-      })
-    );
+    respPane.appendChild(buildResponsePaneContent(doc, request, respDecrypt));
 
     const headerPane = doc.createElement("div");
     headerPane.className = "detail-pane" + (defaultTab === "headers" ? " active" : "");
-    if (headerCount === 0) {
-      const empty = doc.createElement("div");
-      empty.className = "detail-empty";
-      empty.textContent = "未采集到请求头/响应头";
-      headerPane.appendChild(empty);
-    } else {
-      const reqCard = doc.createElement("div");
-      reqCard.className = "detail-card";
-      const reqHead = doc.createElement("div");
-      reqHead.className = "detail-card-head";
-      const reqTitle = doc.createElement("span");
-      reqTitle.className = "detail-card-title";
-      reqTitle.textContent = "请求头";
-      reqHead.appendChild(reqTitle);
-      reqHead.appendChild(
-        createDetailBadge(doc, String(Object.keys(reqHeaders).length) + " 项", "")
-      );
-      const reqBody = doc.createElement("div");
-      reqBody.className = "detail-card-body";
-      reqBody.appendChild(
-        createKeyValuePanel(doc, reqHeaders, { emptyText: "无请求头" })
-      );
-      reqCard.appendChild(reqHead);
-      reqCard.appendChild(reqBody);
-      headerPane.appendChild(reqCard);
-
-      const respCard = doc.createElement("div");
-      respCard.className = "detail-card";
-      respCard.style.marginTop = "12px";
-      const respHead = doc.createElement("div");
-      respHead.className = "detail-card-head";
-      const respTitle = doc.createElement("span");
-      respTitle.className = "detail-card-title";
-      respTitle.textContent = "响应头";
-      respHead.appendChild(respTitle);
-      respHead.appendChild(
-        createDetailBadge(doc, String(Object.keys(respHeaders).length) + " 项", "")
-      );
-      const respBody = doc.createElement("div");
-      respBody.className = "detail-card-body";
-      respBody.appendChild(
-        createKeyValuePanel(doc, respHeaders, { emptyText: "无响应头" })
-      );
-      respCard.appendChild(respHead);
-      respCard.appendChild(respBody);
-      headerPane.appendChild(respCard);
-    }
+    headerPane.appendChild(buildHeaderPaneContent(doc, reqHeaders, respHeaders));
 
     // ---- 标签栏 ----
     const tabBar = buildDetailTabs(doc, [
@@ -1488,42 +1747,7 @@
 
     const titleWrap = doc.createElement("div");
     titleWrap.style.cssText = "display:flex;align-items:center;gap:8px;min-width:0;";
-    const titleEl = doc.createElement("span");
-    titleEl.className = "detail-toolbar-title";
-    titleEl.textContent = "请求详情";
-    titleWrap.appendChild(titleEl);
-    const methodTag = doc.createElement("span");
-    const methodUpper = String(request.method || "GET").toUpperCase();
-    methodTag.className = "detail-badge";
-    methodTag.textContent = methodUpper;
-    methodTag.style.background =
-      methodUpper === "GET"
-        ? "#e8f5e9"
-        : methodUpper === "POST"
-        ? "#e3f2fd"
-        : methodUpper === "DELETE"
-        ? "#fdecea"
-        : "#f1f5f9";
-    methodTag.style.color =
-      methodUpper === "GET"
-        ? "#2e7d32"
-        : methodUpper === "POST"
-        ? "#1565c0"
-        : methodUpper === "DELETE"
-        ? "#c62828"
-        : "#374151";
-    titleWrap.appendChild(methodTag);
-    if (request.status != null) {
-      const statusTag = doc.createElement("span");
-      statusTag.className = "detail-badge";
-      const tone = getStatusTone(request.status);
-      statusTag.textContent = String(request.status);
-      statusTag.style.background =
-        tone === "ok" ? "#e8f5e9" : tone === "warn" ? "#fff8e6" : tone === "err" ? "#fdecea" : "#eef2f7";
-      statusTag.style.color =
-        tone === "ok" ? "#2e7d32" : tone === "warn" ? "#a16207" : tone === "err" ? "#c62828" : "#64748b";
-      titleWrap.appendChild(statusTag);
-    }
+    fillDetailTitle(doc, titleWrap, request);
     toolbar.appendChild(titleWrap);
 
     const toolbarActions = doc.createElement("div");
@@ -1532,11 +1756,18 @@
     const copyAllBtn = doc.createElement("button");
     copyAllBtn.className = "detail-btn";
     copyAllBtn.textContent = "复制详情";
-    const anyDecrypted = reqDecrypt.ok || respDecrypt.ok;
-    copyAllBtn.title = anyDecrypted
-      ? "复制 URL、请求体（明文）、响应体（明文）与 Header"
-      : "复制 URL、请求体、响应体与 Header";
+    copyAllBtn.title =
+      reqDecrypt.ok || respDecrypt.ok
+        ? "复制 URL、请求体（明文）、响应体（明文）与 Header"
+        : "复制 URL、请求体、响应体与 Header";
     copyAllBtn.addEventListener("click", () => {
+      // 局部刷新后解密结果可能已更新：优先取当前详情状态里的结果
+      const st =
+        detailViewState && detailViewState.requestId === request.id
+          ? detailViewState
+          : null;
+      const reqD = st ? st.reqDecrypt : reqDecrypt;
+      const respD = st ? st.respDecrypt : respDecrypt;
       // 已解密的报文优先复制明文
       const bodyForCopy = (dec, raw) => (dec && dec.ok ? dec.plain : raw);
       const payload = {
@@ -1546,9 +1777,9 @@
         duration: request.duration,
         timestamp: request.timestamp,
         requestHeaders: request.headers || {},
-        requestBody: bodyForCopy(reqDecrypt, request.requestBody),
+        requestBody: bodyForCopy(reqD, request.requestBody),
         responseHeaders: request.responseHeaders || {},
-        responseBody: bodyForCopy(respDecrypt, request.responseBody),
+        responseBody: bodyForCopy(respD, request.responseBody),
       };
       let text;
       try {
@@ -1574,40 +1805,53 @@
     toolbar.appendChild(toolbarActions);
 
     detailPanel.appendChild(toolbar);
-    detailPanel.appendChild(
-      buildRequestSummaryCard(doc, request, { request: reqDecrypt, response: respDecrypt })
-    );
+    const summaryEl = buildRequestSummaryCard(doc, request, {
+      request: reqDecrypt,
+      response: respDecrypt,
+    });
+    detailPanel.appendChild(summaryEl);
     detailPanel.appendChild(tabBar);
     detailPanel.appendChild(panesWrap);
 
     const footnote = doc.createElement("div");
     footnote.className = "detail-footnote";
-    const hints = [];
-    hints.push("↑/↓ 切换请求，Esc 关闭");
-    if (reqEnc || respEnc) {
-      // 优先级：已解密 > 私钥问题 > 缺会话密钥 > 其它失败
-      const keyProblem =
-        (reqDecrypt.error && /私钥|配对/.test(reqDecrypt.error)) ||
-        (respDecrypt.error && /私钥|配对/.test(respDecrypt.error));
-      if (reqDecrypt.ok || respDecrypt.ok) {
-        hints.push("点「加密」可查看原始密文，点「美化」切换树形视图");
-      } else if (keyProblem) {
-        hints.push("私钥不可用：请在设置中粘贴当前环境对应的 RSA 私钥");
-      } else if (sessionState === "no-session") {
-        hints.push("响应解密需要该请求的会话密钥：请在页面发起请求前开启监控");
-      } else if (sessionState === "error" || reqDecrypt.error || respDecrypt.error) {
-        hints.push("解密未成功，原因见对应标签内的提示");
-      }
-    }
-    footnote.textContent = hints.join(" · ");
+    footnote.textContent = buildDetailFootnoteText(
+      reqEnc,
+      respEnc,
+      reqDecrypt,
+      respDecrypt,
+      sessionState
+    );
     detailPanel.appendChild(footnote);
 
     if (backToTopBtn) {
       detailPanel.appendChild(backToTopBtn);
     }
 
-    // 首次打开滚动到顶部；异步补全刷新时保持当前位置
-    if (!options.force) detailPanel.scrollTop = 0;
+    // 记录渲染状态：同一请求内容稍后补全时做局部刷新（见 refreshOpenRequestDetails）
+    detailViewState = {
+      requestId: request.id,
+      reqPane: reqPane,
+      respPane: respPane,
+      headerPane: headerPane,
+      tabBar: tabBar,
+      summaryEl: summaryEl,
+      footnoteEl: footnote,
+      titleWrap: titleWrap,
+      copyAllBtn: copyAllBtn,
+      reqBodyRef: request.requestBody,
+      respBodyRef: request.responseBody,
+      reqPlainRef: reqDecrypt.ok ? reqDecrypt.plain : null,
+      respPlainRef: respDecrypt.ok ? respDecrypt.plain : null,
+      reqHeadersRef: reqHeaders,
+      respHeadersRef: respHeaders,
+      reqDecrypt: reqDecrypt,
+      respDecrypt: respDecrypt,
+      pair: pair,
+    };
+
+    // 首次打开滚动到顶部；局部刷新不走这里
+    detailPanel.scrollTop = 0;
     openDetailDrawer();
   }
 

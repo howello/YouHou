@@ -26,13 +26,16 @@
   let requestHistory = [];
   // 历史记录最大保存数量
   const MAX_HISTORY_SIZE = 100;
-  // 列表/控制台 DOM 显示上限（内存历史另计）
-  const REQUEST_LIST_VIEW_MAX = 50;
+  // 列表展示上限：与历史容量一致，避免“存了 100 条却只能看前 50 条”
+  const REQUEST_LIST_VIEW_MAX = MAX_HISTORY_SIZE;
   const CONSOLE_VIEW_MAX = 300;
   const CONSOLE_MEM_MAX = 800;
   // 历史落盘 debounce 与大 body 截断（仅磁盘；内存保留完整 body）
   const HISTORY_PERSIST_DEBOUNCE_MS = 800;
   const BODY_PERSIST_MAX_CHARS = 51200;
+  // 单次落盘总预算：100 条 × 50KB 时最坏可达 10MB，会周期性阻塞主线程。
+  // 超出预算的条目按「请求+响应合计」继续截断。
+  const HISTORY_PERSIST_TOTAL_MAX_CHARS = 2 * 1024 * 1024;
   // Base64 DFS 扫描上限
   const BASE64_MAX_DEPTH = 8;
   const BASE64_MAX_FIELDS = 200;
@@ -53,20 +56,32 @@
   let originalFetch = window.fetch;
   let originalXHROpen = XMLHttpRequest.prototype.open;
   let originalXHRSend = XMLHttpRequest.prototype.send;
+  // 详情抽屉渲染状态（detail.js 使用；ui/base.js 关闭抽屉时需要清空）
+  let detailViewState = null;
   // 控制台日志历史
   let consoleLogs = [];
+  // 控制台日志批量渲染缓冲（避免每条日志一次 setTimeout / 一次全量过滤）
+  let pendingConsoleLogs = [];
+  let consoleFlushScheduled = false;
+  const CONSOLE_FLUSH_DELAY_MS = 50;
   // 控制台日志短窗口去重（type+content，约 50ms）
   let lastConsoleDedupKey = "";
   let lastConsoleDedupAt = 0;
   const CONSOLE_DEDUP_MS = 50;
-  // 原始console方法
-  let originalConsole = {
-    log: console.log,
-    error: console.error,
-    warn: console.warn,
-    info: console.info,
-    debug: console.debug,
-  };
+  // 原始console方法：按实际存在的方法动态收录，避免拦截 console.trace 等
+  // 未收录方法时调用 undefined.apply 抛错，也避免 `if (originalConsole.x)` 永远为假。
+  const CONSOLE_INTERCEPT_METHODS = [
+    "log", "error", "warn", "info", "debug", "trace",
+    "table", "time", "timeEnd", "timeLog", "count", "countReset",
+    "group", "groupCollapsed", "groupEnd", "clear", "assert",
+    "dir", "dirxml", "profile", "profileEnd", "timeStamp",
+  ];
+  const originalConsole = {};
+  CONSOLE_INTERCEPT_METHODS.forEach((method) => {
+    if (typeof console[method] === "function") {
+      originalConsole[method] = console[method];
+    }
+  });
   // 监控URL关键字列表
   let monitorKeywords = [];
 
@@ -967,10 +982,15 @@
     }
   }
 
+  // 配置版本号：每次保存 +1。详情页的解密结果缓存用它判断“密钥/开关是否变了”，
+  // 避免用户改完配置后仍看到旧缓存里的解密失败。
+  let decryptConfigVersion = 0;
+
   function saveDecryptConfig(cfg) {
     const next = Object.assign({}, DEFAULT_DECRYPT_CONFIG, cfg || {});
     GM_setValue(DECRYPT_CONFIG_STORAGE_KEY, JSON.stringify(next));
     applyDecryptConfig(next);
+    decryptConfigVersion += 1;
     return next;
   }
 
@@ -1092,16 +1112,21 @@
     return out;
   }
 
+  // 「自动解密」开关（与「是否配置了私钥」分开判断，避免提示误导）
+  function isAutoDecryptEnabled() {
+    return getDecryptConfig().autoDecrypt !== false;
+  }
+
   // 详情页自动解密用：受「自动解密」开关约束
   function listAvailableSigners(preferredEnv) {
-    const cfg = getDecryptConfig();
-    if (!cfg.autoDecrypt) return [];
+    if (!isAutoDecryptEnabled()) return [];
     return listConfiguredSigners(preferredEnv);
   }
 
-  // 是否至少有一把可用私钥
+  // 是否至少有一把可用私钥（与自动解密开关无关：
+  // 开关关闭时私钥仍然存在，只是详情页不自动解密）
   function canDecryptForUrl(url) {
-    return listAvailableSigners(guessEnvByUrl(url)).length > 0;
+    return listConfiguredSigners(guessEnvByUrl(url)).length > 0;
   }
 
   // 兼容旧调用
@@ -1196,12 +1221,21 @@
   }
 
   // body 是否含加密字段（对象递归 + 文本关键字兜底）
+  // 注意：对象只做递归遍历，不再兜底 JSON.stringify 整棵对象——
+  // 列表每项渲染与详情重建都会调用本函数，大对象全量美化序列化会明显卡顿。
   function bodyHasEncFields(body) {
     if (body == null) return false;
     if (typeof body === "object") {
       let found = false;
       const walk = (value, level) => {
-        if (found || level > 14 || value == null || typeof value !== "object") return;
+        if (found || level > 14 || value == null) return;
+        if (typeof value === "string") {
+          // 兼容「JSON 被当作字符串字段」的报文：只对字符串做关键字检测，
+          // 不整棵对象 JSON.stringify（大对象全量序列化是列表渲染的主要卡顿点）。
+          if (textHasEncKeyword(value)) found = true;
+          return;
+        }
+        if (typeof value !== "object") return;
         if (Array.isArray(value)) {
           value.forEach((item) => walk(item, level + 1));
           return;
@@ -1212,8 +1246,7 @@
         });
       };
       walk(body, 0);
-      if (found) return true;
-      return textHasEncKeyword(bodyToText(body));
+      return found;
     }
     return textHasEncKeyword(bodyToText(body));
   }
@@ -1229,14 +1262,19 @@
       return { ok: false, error: "不是加密信封（缺少 version/timestamp/encKey/nonce/encData）" };
     }
     const useEnv = env || currentCryptoEnv();
-    const signers = options && options.manual
+    const manual = !!(options && options.manual);
+    const signers = manual
       ? listConfiguredSigners(useEnv)
       : listAvailableSigners(useEnv);
     if (!signers.length) {
-      return {
-        ok: false,
-        error: "没有可用的私钥（" + describeSigners(useEnv) + "）",
-      };
+      const hasKeys = listConfiguredSigners(useEnv).length > 0;
+      // 区分「私钥未配置 / 格式错误」与「只是关闭了自动解密」，
+      // 否则明明配置了私钥却提示“没有可用的私钥”，排查时非常误导。
+      const message =
+        !manual && hasKeys
+          ? "已关闭「自动解密」：请在设置中开启，或使用加解密工具手动解密"
+          : "没有可用的私钥（" + describeSigners(useEnv) + "）";
+      return { ok: false, error: message, autoDecryptOff: !manual && hasKeys };
     }
     // 多把私钥依次尝试：站点环境与密钥环境不一定一致
     const picked = createSessionWithAnyKey(obj, signers);
@@ -1521,33 +1559,100 @@
 
     const reqBody = requestInfo.requestBody;
     const respBody = requestInfo.responseBody;
+
+    // 明文缓存：按「body 引用」失效。响应体异步补全时 requestInfo.responseBody
+    // 会被替换为新对象，引用变化即重新解密；否则重复打开详情/重建 UI 不再重跑
+    // RSA(80~500ms) + AES-GCM(约 1.2ms/KB)。
+    const cache = requestInfo._decryptCache;
+    const cacheValid =
+      cache &&
+      cache.reqBody === reqBody &&
+      cache.respBody === respBody &&
+      cache.configVersion === decryptConfigVersion;
+    if (cacheValid) {
+      result.session = cache.session;
+      result.signer = cache.signer;
+      result.request = cache.request;
+      result.response = cache.response;
+      return result;
+    }
+
     const reqHasEnc = bodyHasEncFields(reqBody);
     const respHasEnc = bodyHasEncFields(respBody);
+    const nextCache = {
+      reqBody: reqBody,
+      respBody: respBody,
+      configVersion: decryptConfigVersion,
+      session: null,
+      signer: null,
+      request: { ok: false },
+      response: { ok: false },
+    };
 
-    // 1) 请求体：优先用已保存的明文（历史记录），否则现场解信封
+    // 会话密钥跨「响应体变化」复用：慢接口常见「详情已打开 → 响应体才到达」，
+    // 此时上面的 body 引用缓存会失效，但请求信封没变，不必再跑一次 RSA。
+    const prevSession = requestInfo._decryptSession;
+    if (
+      prevSession &&
+      prevSession.configVersion === decryptConfigVersion &&
+      prevSession.reqBody === reqBody
+    ) {
+      result.session = prevSession.session;
+      result.signer = prevSession.signer;
+      nextCache.session = prevSession.session;
+      nextCache.signer = prevSession.signer;
+    }
+
+    // 1) 请求体：有已保存明文时优先使用；若同时缺少会话密钥（如历史记录），
+    //    仍尝试解一次信封以恢复会话，失败则退回已保存明文。
     if (reqHasEnc) {
-      const r = decryptRequestBody(reqBody, env);
-      if (r.ok) {
-        result.request = {
-          ok: true,
-          plain: r.plainObject != null ? r.plainObject : r.plain,
-        };
-        result.session = r.session;
-        result.signer = r.signer; // 实际生效的密钥组
-      } else {
-        result.request = { ok: false, error: r.error };
+      const needSession = !result.session;
+      if (requestInfo.requestBodyPlain == null || needSession) {
+        const r = decryptRequestBody(reqBody, env);
+        if (r.ok) {
+          const plain = r.plainObject != null ? r.plainObject : r.plain;
+          result.request = { ok: true, plain: plain };
+          result.session = r.session;
+          result.signer = r.signer; // 实际生效的密钥组
+          // 明文随历史落盘（serializeHistoryForPersist 已支持这两个字段），
+          // 刷新页面后无需会话密钥也能查看。
+          requestInfo.requestBodyPlain = plain;
+          requestInfo._decryptSession = {
+            configVersion: decryptConfigVersion,
+            reqBody: reqBody,
+            session: r.session,
+            signer: r.signer,
+          };
+          nextCache.session = r.session;
+          nextCache.signer = r.signer;
+        } else if (requestInfo.requestBodyPlain == null) {
+          result.request = { ok: false, error: r.error };
+          if (r.autoDecryptOff) result.request.autoDecryptOff = true;
+        }
       }
+      if (requestInfo.requestBodyPlain != null && !result.request.ok) {
+        // 解不出会话但有历史明文：至少让用户能看到明文
+        result.request = { ok: true, plain: requestInfo.requestBodyPlain };
+      }
+      nextCache.request = result.request;
     }
 
     // 2) 响应体
     if (respHasEnc) {
       if (requestInfo.responseBodyPlain != null) {
         result.response = { ok: true, plain: requestInfo.responseBodyPlain };
+        nextCache.response = result.response;
       } else if (!listAvailableSigners(env).length) {
+        // 私钥可用但开关关闭时，给出准确原因，不要报“没有私钥”
+        const hasKeys = listConfiguredSigners(env).length > 0;
         result.response = {
           ok: false,
-          error: "没有可用的私钥（" + describeSigners(env) + "）",
+          autoDecryptOff: hasKeys,
+          error: hasKeys
+            ? "已关闭「自动解密」：请在设置中开启，或使用加解密工具手动解密"
+            : "没有可用的私钥（" + describeSigners(env) + "）",
         };
+        nextCache.response = result.response;
       } else if (!result.session) {
         // 响应必须复用请求的会话密钥；请求解不开时，响应必然解不开
         result.response = {
@@ -1558,19 +1663,30 @@
             "当前请求体未能解出会话密钥" +
             (result.request.error ? "（原因：" + result.request.error + "）" : ""),
         };
+        nextCache.response = result.response;
       } else {
         const r = decryptResponseBody(respBody, result.session);
         if (r.ok) {
-          result.response = {
-            ok: true,
-            plain: r.plainObject != null ? r.plainObject : r.plain,
-          };
+          const plain = r.plainObject != null ? r.plainObject : r.plain;
+          result.response = { ok: true, plain: plain };
+          requestInfo.responseBodyPlain = plain;
+          nextCache.response = result.response;
         } else {
           result.response = { ok: false, error: r.error };
+          nextCache.response = result.response;
         }
       }
     }
 
+    requestInfo._decryptCache = nextCache;
+    // 解出明文后触发一次 debounce 落盘，保证「刷新页面后仍能看到明文」
+    if (result.request.ok || result.response.ok) {
+      try {
+        schedulePersistRequestHistory();
+      } catch (e) {
+        /* list.js 未加载时忽略（正常运行时已加载） */
+      }
+    }
     return result;
   }
 
@@ -1811,162 +1927,56 @@
       consoleLogs.shift();
     }
 
-    // 增量追加显示（仅在 monitorWindow 可用时更新；全量重建见 updateConsoleLogs）
+    // 增量追加显示：先入缓冲，按帧级批量追加（仅当监控窗口可用）。
+    // 原实现每条日志一个 setTimeout + 一次全量 applyConsoleFilter，日志密集时 O(n²)。
     try {
       if (typeof monitorWindow !== "undefined" && monitorWindow && !monitorWindow.closed) {
-        setTimeout(() => {
-          appendConsoleLogEntry({ type, timestamp, content });
-        }, 0);
+        pendingConsoleLogs.push({ type, timestamp, content });
+        if (pendingConsoleLogs.length > CONSOLE_MEM_MAX) {
+          pendingConsoleLogs = pendingConsoleLogs.slice(-CONSOLE_MEM_MAX);
+        }
+        if (!consoleFlushScheduled) {
+          consoleFlushScheduled = true;
+          setTimeout(flushPendingConsoleLogs, CONSOLE_FLUSH_DELAY_MS);
+        }
       }
     } catch (e) {
     }
   }
 
+  // 批量追加待渲染的控制台日志（由 addConsoleLog 调度）
+  function flushPendingConsoleLogs() {
+    consoleFlushScheduled = false;
+    if (!pendingConsoleLogs.length) return;
+    if (typeof monitorWindow === "undefined" || !monitorWindow || monitorWindow.closed) {
+      pendingConsoleLogs = [];
+      return;
+    }
+    const panel = monitorWindow.document.getElementById("console-logs");
+    if (!panel) {
+      pendingConsoleLogs = [];
+      return;
+    }
+    const batch = pendingConsoleLogs;
+    pendingConsoleLogs = [];
+    appendConsoleLogEntries(batch);
+  }
+
   // 立即拦截控制台方法，确保从页面加载开始就能捕获所有日志
+  // 按 CONSOLE_INTERCEPT_METHODS 统一包装：只处理当前环境真实存在的方法，
+  // 不再逐个手写 if 判断（原实现漏了 trace 的兜底，且 table/time 等永远拦不到）。
   (function interceptConsoleMethods() {
-    console.log = function (...args) {
-      addConsoleLog("log", ...args);
-      originalConsole.log.apply(console, args);
-    };
-
-    console.error = function (...args) {
-      addConsoleLog("error", ...args);
-      originalConsole.error.apply(console, args);
-    };
-
-    console.warn = function (...args) {
-      addConsoleLog("warn", ...args);
-      originalConsole.warn.apply(console, args);
-    };
-
-    console.info = function (...args) {
-      addConsoleLog("info", ...args);
-      originalConsole.info.apply(console, args);
-    };
-
-    console.debug = function (...args) {
-      addConsoleLog("debug", ...args);
-      originalConsole.debug.apply(console, args);
-    };
-
-    // 拦截 trace 方法以捕获堆栈跟踪
-    console.trace = function (...args) {
-      addConsoleLog("trace", ...args);
-      originalConsole.trace.apply(console, args);
-    };
-
-    // 拦截其他控制台方法
-    if (originalConsole.table) {
-      console.table = function (...args) {
-        addConsoleLog("table", ...args);
-        originalConsole.table.apply(console, args);
+    CONSOLE_INTERCEPT_METHODS.forEach((method) => {
+      const original = originalConsole[method];
+      if (typeof original !== "function") return;
+      console[method] = function (...args) {
+        // console.assert 只在断言失败时输出，成功时保持静默
+        if (method !== "assert" || !args[0]) {
+          addConsoleLog(method, ...args);
+        }
+        original.apply(console, args);
       };
-    }
-
-    if (originalConsole.time) {
-      console.time = function (...args) {
-        addConsoleLog("time", ...args);
-        originalConsole.time.apply(console, args);
-      };
-    }
-
-    if (originalConsole.timeEnd) {
-      console.timeEnd = function (...args) {
-        addConsoleLog("timeEnd", ...args);
-        originalConsole.timeEnd.apply(console, args);
-      };
-    }
-
-    if (originalConsole.timeLog) {
-      console.timeLog = function (...args) {
-        addConsoleLog("timeLog", ...args);
-        originalConsole.timeLog.apply(console, args);
-      };
-    }
-
-    if (originalConsole.count) {
-      console.count = function (...args) {
-        addConsoleLog("count", ...args);
-        originalConsole.count.apply(console, args);
-      };
-    }
-
-    if (originalConsole.countReset) {
-      console.countReset = function (...args) {
-        addConsoleLog("countReset", ...args);
-        originalConsole.countReset.apply(console, args);
-      };
-    }
-
-    if (originalConsole.group) {
-      console.group = function (...args) {
-        addConsoleLog("group", ...args);
-        originalConsole.group.apply(console, args);
-      };
-    }
-
-    if (originalConsole.groupCollapsed) {
-      console.groupCollapsed = function (...args) {
-        addConsoleLog("groupCollapsed", ...args);
-        originalConsole.groupCollapsed.apply(console, args);
-      };
-    }
-
-    if (originalConsole.groupEnd) {
-      console.groupEnd = function (...args) {
-        addConsoleLog("groupEnd", ...args);
-        originalConsole.groupEnd.apply(console, args);
-      };
-    }
-
-    if (originalConsole.clear) {
-      console.clear = function (...args) {
-        addConsoleLog("clear", ...args);
-        originalConsole.clear.apply(console, args);
-      };
-    }
-
-    if (originalConsole.assert) {
-      console.assert = function (...args) {
-        addConsoleLog("assert", ...args);
-        originalConsole.assert.apply(console, args);
-      };
-    }
-
-    if (originalConsole.dir) {
-      console.dir = function (...args) {
-        addConsoleLog("dir", ...args);
-        originalConsole.dir.apply(console, args);
-      };
-    }
-
-    if (originalConsole.dirxml) {
-      console.dirxml = function (...args) {
-        addConsoleLog("dirxml", ...args);
-        originalConsole.dirxml.apply(console, args);
-      };
-    }
-
-    if (originalConsole.profile) {
-      console.profile = function (...args) {
-        addConsoleLog("profile", ...args);
-        originalConsole.profile.apply(console, args);
-      };
-    }
-
-    if (originalConsole.profileEnd) {
-      console.profileEnd = function (...args) {
-        addConsoleLog("profileEnd", ...args);
-        originalConsole.profileEnd.apply(console, args);
-      };
-    }
-
-    if (originalConsole.timeStamp) {
-      console.timeStamp = function (...args) {
-        addConsoleLog("timeStamp", ...args);
-        originalConsole.timeStamp.apply(console, args);
-      };
-    }
+    });
   })();
 
   // 注入脚本以捕获页面主上下文（Main World）的控制台日志
@@ -1979,13 +1989,12 @@
           if (window.__api_monitor_intercepted) return;
           window.__api_monitor_intercepted = true;
           
-          const originalConsole = {
-            log: console.log,
-            error: console.error,
-            warn: console.warn,
-            info: console.info,
-            debug: console.debug
-          };
+          // 与用户脚本侧共用同一份方法清单，避免两边拦截范围不一致
+          const METHODS = ${JSON.stringify(CONSOLE_INTERCEPT_METHODS)};
+          const originalConsole = {};
+          METHODS.forEach(function (m) {
+            if (typeof console[m] === "function") originalConsole[m] = console[m];
+          });
 
           // 格式化参数为字符串，处理循环引用和Error对象
           function formatArgs(args) {
@@ -2022,43 +2031,37 @@
           }
 
           // 拦截指定的控制台方法
+          // 只有 error / warn 才采集调用栈：每条日志都 new Error() 会明显拖慢
+          // 高频日志页面，而普通 log/info/debug 的栈大多没有排查价值。
+          const STACK_METHODS = { error: 1, warn: 1, assert: 1 };
           function intercept(type) {
             if (!originalConsole[type]) return;
             console[type] = function(...args) {
               try {
-                // 格式化日志内容
-                let content = formatArgs(args);
-                
-                // 尝试获取堆栈信息并添加到日志中
-                try {
-                  const err = new Error();
-                  if (err.stack) {
-                    // stack format usually:
-                    // Error
-                    //    at console.warn (<anonymous>:...)
-                    //    at <user_code>
-                    const lines = err.stack.split('\\n');
-                    // Skip the first line (Error) and the second line (this interceptor function)
-                    // We want to show where the log actually happened
-                    if (lines.length > 2) {
-                       // Find the first line that is NOT from our interceptor code
-                       // Since this is an injected script, identifying "our" code might be tricky 
-                       // but generally simply skipping the top frames is enough.
-                       // We append the stack trace starting from the caller
-                       const callerStack = lines.slice(2).join('\\n');
-                       if (callerStack) {
-                         content += '\\n\\n[Stack Trace]\\n' + callerStack;
-                       }
+                // console.assert 只在断言失败时上报，成功时保持静默
+                if (type !== "assert" || !args[0]) {
+                  let content = formatArgs(args);
+                  if (STACK_METHODS[type]) {
+                    try {
+                      const err = new Error();
+                      if (err.stack) {
+                        const lines = err.stack.split('\\n');
+                        if (lines.length > 2) {
+                          const callerStack = lines.slice(2).join('\\n');
+                          if (callerStack) {
+                            content += '\\n\\n[Stack Trace]\\n' + callerStack;
+                          }
+                        }
+                      }
+                    } catch (stackErr) {
+                      // ignore stack capture errors
                     }
                   }
-                } catch (stackErr) {
-                  // ignore stack capture errors
+                  // 发送自定义事件给用户脚本
+                  window.dispatchEvent(new CustomEvent('api-monitor-console-log', {
+                    detail: { type, content }
+                  }));
                 }
-
-                // 发送自定义事件给用户脚本
-                window.dispatchEvent(new CustomEvent('api-monitor-console-log', {
-                  detail: { type, content }
-                }));
               } catch (e) {
                 // 忽略错误，防止破坏应用
               }
@@ -2067,7 +2070,7 @@
             };
           }
 
-          ['log', 'error', 'warn', 'info', 'debug'].forEach(intercept);
+          METHODS.forEach(intercept);
         })();
       `;
 
@@ -2171,6 +2174,37 @@
   let statusIcon = null;
 
 
+  // 状态图标位置：按域名保存，刷新/重开后保持用户拖到的位置
+  function getStatusIconPositionKey() {
+    return "apiMonitorIconPos_" + getDomainKey();
+  }
+
+  function loadStatusIconPosition() {
+    try {
+      const raw = GM_getValue(getStatusIconPositionKey(), "");
+      if (!raw) return null;
+      const pos = typeof raw === "string" ? JSON.parse(raw) : raw;
+      if (!pos || typeof pos.left !== "number" || typeof pos.top !== "number") return null;
+      // 视口变化后把图标收回可见范围
+      const maxLeft = Math.max(0, (window.innerWidth || 0) - 48);
+      const maxTop = Math.max(0, (window.innerHeight || 0) - 48);
+      return {
+        left: Math.min(Math.max(0, pos.left), maxLeft),
+        top: Math.min(Math.max(0, pos.top), maxTop),
+      };
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function saveStatusIconPosition(left, top) {
+    try {
+      GM_setValue(getStatusIconPositionKey(), JSON.stringify({ left: left, top: top }));
+    } catch (e) {
+      /* 位置保存失败不影响使用 */
+    }
+  }
+
   // 更新状态图标视觉效果
   function updateStatusIconVisuals() {
     if (!statusIcon) return;
@@ -2198,8 +2232,15 @@
     statusIcon = document.createElement("div");
     statusIcon.id = "api-monitor-status-icon";
     statusIcon.style.position = "fixed";
-    statusIcon.style.top = "100px";
-    statusIcon.style.right = "20px";
+    // 恢复上次拖动后的位置（按域名保存）
+    const savedPos = loadStatusIconPosition();
+    if (savedPos) {
+      statusIcon.style.left = savedPos.left + "px";
+      statusIcon.style.top = savedPos.top + "px";
+    } else {
+      statusIcon.style.top = "100px";
+      statusIcon.style.right = "20px";
+    }
     statusIcon.style.width = "40px";
     statusIcon.style.height = "40px";
     statusIcon.style.borderRadius = "50%";
@@ -2243,8 +2284,15 @@
     statusIcon._animationStyleSheet = styleSheet;
     statusIcon.innerHTML = "📡";
 
-    // 添加点击事件
-    statusIcon.addEventListener("click", function () {
+    // 添加点击事件（拖动刚结束时忽略这次 click，避免拖完位置就切换监控）
+    let lastStatusIconDragAt = 0;
+    statusIcon.addEventListener("click", function (e) {
+      if (lastStatusIconDragAt && Date.now() - lastStatusIconDragAt < 300) {
+        lastStatusIconDragAt = 0;
+        e.stopPropagation();
+        e.preventDefault();
+        return;
+      }
       if (!isMonitoring) {
         toggleMonitoring();
       } else {
@@ -2260,10 +2308,16 @@
 
     // 实现拖动功能
     let isDragging = false;
+    let dragMoved = false;
+    let startX = 0;
+    let startY = 0;
     let offsetX, offsetY;
 
     statusIcon.addEventListener("mousedown", function (e) {
       isDragging = true;
+      dragMoved = false;
+      startX = e.clientX;
+      startY = e.clientY;
       const rect = statusIcon.getBoundingClientRect();
       offsetX = e.clientX - rect.left;
       offsetY = e.clientY - rect.top;
@@ -2273,21 +2327,33 @@
     });
 
     document.addEventListener("mousemove", function (e) {
-      if (isDragging) {
-        const x = e.clientX - offsetX;
-        const y = e.clientY - offsetY;
-        statusIcon.style.left = x + "px";
-        statusIcon.style.top = y + "px";
-        statusIcon.style.transform = "none"; // 移除居中变换
+      if (!isDragging) return;
+      // 超过 4px 才算拖动；轻微抖动仍按点击处理
+      if (!dragMoved) {
+        if (Math.abs(e.clientX - startX) < 4 && Math.abs(e.clientY - startY) < 4) {
+          return;
+        }
+        dragMoved = true;
       }
+      const x = e.clientX - offsetX;
+      const y = e.clientY - offsetY;
+      // 同时设置 left/top 时清除 right，否则 right 与 left 同时生效会拉宽/错位
+      statusIcon.style.left = x + "px";
+      statusIcon.style.top = y + "px";
+      statusIcon.style.right = "auto";
+      statusIcon.style.transform = "none"; // 移除居中变换
     });
 
     document.addEventListener("mouseup", function () {
-      if (isDragging) {
-        isDragging = false;
-        statusIcon.style.cursor = "move";
-        // 恢复呼吸动画
-        statusIcon.removeAttribute("data-dragging");
+      if (!isDragging) return;
+      isDragging = false;
+      statusIcon.style.cursor = "move";
+      // 恢复呼吸动画
+      statusIcon.removeAttribute("data-dragging");
+      if (dragMoved) {
+        lastStatusIconDragAt = Date.now();
+        const rect = statusIcon.getBoundingClientRect();
+        saveStatusIconPosition(Math.round(rect.left), Math.round(rect.top));
       }
     });
 
@@ -3886,6 +3952,8 @@
         closeWindowBtn.addEventListener("click", () => {
           monitorWindow.close();
           monitorWindow = null;
+          // 详情状态随之失效
+          detailViewState = null;
           // 停止监控
           if (isMonitoring) {
             toggleMonitoring();
@@ -4061,13 +4129,7 @@
     // 监听窗口关闭事件：仅释放引用，不在这里停监控
     // （窗口关闭不应停止网络拦截；监控开关由菜单控制）
     monitorWindow.addEventListener("beforeunload", () => {
-      if (monitorWindow) {
-        try {
-          monitorWindow = null;
-        } catch (e) {
-          /* ignore */
-        }
-      }
+      detailViewState = null;
       currentlyOpenRequestId = null;
     });
 
@@ -4077,6 +4139,10 @@
   }
 
   // ========== ui/base.js ==========
+  // 控制台筛选状态（增量渲染与全量过滤共用；提前声明避免 TDZ）
+  let consoleFilterType = "all";
+  let consoleSearchText = "";
+
   // 打开/关闭请求详情抽屉（从右向左）
   function openDetailDrawer() {
     if (!monitorWindow || monitorWindow.closed) return;
@@ -4087,6 +4153,8 @@
   }
 
   function closeDetailDrawer() {
+    // 关闭时丢弃详情渲染状态，避免之后对已关闭的抽屉做局部刷新
+    detailViewState = null;
     if (!monitorWindow || monitorWindow.closed) {
       currentlyOpenRequestId = null;
       return;
@@ -4618,22 +4686,57 @@
     return logElement;
   }
 
-  // 增量追加一条控制台日志（超 CONSOLE_VIEW_MAX 删最旧）
-  function appendConsoleLogEntry(log) {
+  // 增量追加控制台日志（批量；超 CONSOLE_VIEW_MAX 删最旧）
+  // 仅过滤新插入的节点，且只有用户本来就停在底部时才自动滚动，
+  // 避免高频日志页面 O(n²) 过滤 + 上翻查看时被不断拉回底部。
+  function appendConsoleLogEntries(logs) {
     if (typeof monitorWindow === "undefined" || !monitorWindow || monitorWindow.closed) {
       return;
     }
-
     const consolePanel = monitorWindow.document.getElementById("console-logs");
-    if (!consolePanel) return;
+    if (!consolePanel || !logs || !logs.length) return;
 
-    const entry = buildConsoleLogElement(log);
-    consolePanel.appendChild(entry);
+    const nearBottom =
+      consolePanel.scrollHeight - consolePanel.scrollTop - consolePanel.clientHeight < 40;
+    const totalEl = monitorWindow.document.getElementById("console-total");
+
+    logs.forEach((log) => {
+      const entry = buildConsoleLogElement(log);
+      consolePanel.appendChild(entry);
+      if (!consoleRowMatchesFilter(entry)) entry.style.display = "none";
+    });
     while (consolePanel.children.length > CONSOLE_VIEW_MAX) {
       consolePanel.removeChild(consolePanel.firstChild);
     }
-    applyConsoleFilter();
-    consolePanel.scrollTop = consolePanel.scrollHeight;
+    updateConsoleTotal(totalEl, consolePanel);
+    if (nearBottom) consolePanel.scrollTop = consolePanel.scrollHeight;
+  }
+
+  // 单条控制台日志是否命中当前筛选（供增量渲染使用）
+  function consoleRowMatchesFilter(row) {
+    const type = (row.className.match(/console-log\s+(\w+)/) || [])[1] || "log";
+    let typeOk = consoleFilterType === "all";
+    if (!typeOk) {
+      if (consoleFilterType === "error") typeOk = type === "error";
+      else if (consoleFilterType === "warn") typeOk = type === "warn";
+      else if (consoleFilterType === "info") typeOk = type === "info";
+      else if (consoleFilterType === "log") typeOk = type === "log";
+    }
+    const q = consoleSearchText.trim().toLowerCase();
+    const textOk = !q || (row.textContent || "").toLowerCase().indexOf(q) !== -1;
+    return typeOk && textOk;
+  }
+
+  // 更新控制台计数文案
+  function updateConsoleTotal(totalEl, consolePanel) {
+    if (!totalEl) return;
+    const rows = consolePanel.children.length;
+    let shown = 0;
+    Array.prototype.forEach.call(consolePanel.children, (row) => {
+      if (row.style.display !== "none") shown++;
+    });
+    const filtered = consoleSearchText.trim() || consoleFilterType !== "all";
+    totalEl.textContent = filtered ? "匹配 " + shown + " / " + rows : "共 " + rows + " 条";
   }
 
   // 全量重建控制台日志显示（切换 Tab / 清空历史时使用）
@@ -4646,6 +4749,9 @@
     if (!consolePanel) return;
 
     consolePanel.innerHTML = "";
+    // 全量重建已包含内存里的全部日志（含尚未渲染的批次），
+    // 清空待渲染缓冲，避免随后的批量追加产生重复行。
+    pendingConsoleLogs = [];
     const recentLogs = consoleLogs.slice(-CONSOLE_VIEW_MAX);
     recentLogs.forEach((log) => {
       consolePanel.appendChild(buildConsoleLogElement(log));
@@ -4655,9 +4761,6 @@
   }
 
   // 控制台筛选：类型 + 关键字（作用于已渲染的 DOM，避免重建）
-  let consoleFilterType = "all";
-  let consoleSearchText = "";
-
   function applyConsoleFilter() {
     if (!monitorWindow || monitorWindow.closed) return;
     const doc = monitorWindow.document;
@@ -4665,25 +4768,10 @@
     if (!logs) return;
     const totalEl = doc.getElementById("console-total");
     const rows = Array.prototype.slice.call(logs.children);
-    let shown = 0;
-    const q = consoleSearchText.trim().toLowerCase();
     rows.forEach((row) => {
-      const type = (row.className.match(/console-log\s+(\w+)/) || [])[1] || "log";
-      let typeOk = consoleFilterType === "all";
-      if (!typeOk) {
-        if (consoleFilterType === "error") typeOk = type === "error";
-        else if (consoleFilterType === "warn") typeOk = type === "warn";
-        else if (consoleFilterType === "info") typeOk = type === "info";
-        else if (consoleFilterType === "log") typeOk = type === "log";
-      }
-      const textOk = !q || (row.textContent || "").toLowerCase().indexOf(q) !== -1;
-      const hit = typeOk && textOk;
-      row.style.display = hit ? "" : "none";
-      if (hit) shown++;
+      row.style.display = consoleRowMatchesFilter(row) ? "" : "none";
     });
-    if (totalEl) {
-      totalEl.textContent = q || consoleFilterType !== "all" ? "匹配 " + shown + " / " + rows.length : "共 " + rows.length + " 条";
-    }
+    updateConsoleTotal(totalEl, logs);
   }
 
   // 获取当前域名的唯一标识
@@ -4772,9 +4860,22 @@
   }
 
   // ========== ui/settings.js ==========
+  // 设置面板的 Esc 监听（跨多次打开共享引用，避免重复打开后残留）
+  let settingsEscHandler = null;
+
+  function removeSettingsEscHandler() {
+    if (settingsEscHandler) {
+      document.removeEventListener("keydown", settingsEscHandler);
+      settingsEscHandler = null;
+    }
+  }
+
   function openSettingsDialog() {
     const existing = document.getElementById("api-monitor-settings-overlay");
-    if (existing) existing.remove();
+    if (existing) {
+      removeSettingsEscHandler();
+      existing.remove();
+    }
 
     const cfg = getDecryptConfig();
     const keywords = getMonitorKeywords();
@@ -4964,6 +5065,15 @@
     const overlay = document.createElement("div");
     overlay.id = "api-monitor-settings-overlay";
 
+    // 统一关闭入口：所有关闭路径（× / 取消 / 保存 / 点遮罩 / Esc）都要
+    // 移除 keydown 监听，否则反复打开设置会不断累积闭包。
+    const closeSettings = () => {
+      // 已被其他路径关闭时不再动全局 Esc 监听（避免误删新打开面板的监听）
+      if (!overlay.parentNode) return;
+      removeSettingsEscHandler();
+      overlay.remove();
+    };
+
     const panel = document.createElement("div");
     panel.className = "api-settings-panel";
     panel.setAttribute("role", "dialog");
@@ -4985,7 +5095,7 @@
     closeBtn.type = "button";
     closeBtn.title = "关闭";
     closeBtn.textContent = "×";
-    closeBtn.onclick = () => overlay.remove();
+    closeBtn.onclick = () => closeSettings();
     head.appendChild(headText);
     head.appendChild(closeBtn);
     panel.appendChild(head);
@@ -5386,7 +5496,7 @@
     cancelBtn.type = "button";
     cancelBtn.className = "api-settings-btn ghost";
     cancelBtn.textContent = "取消";
-    cancelBtn.onclick = () => overlay.remove();
+    cancelBtn.onclick = () => closeSettings();
 
     // 局部 toast（错误提示用，替代 alert）
     function invalidToast(message) {
@@ -5480,6 +5590,9 @@
         pwCertNoSalt: fieldInputs.pwCertNoSalt.value.trim(),
       });
       saveDecryptConfig(next);
+      // 配置变了：清掉已打开详情的解密缓存并重新解密，
+      // 否则用户改完密钥/开关后仍看到旧结果。
+      refreshDetailAfterConfigChange();
 
       // 局部 toast 替代 alert，避免打断
       const toast = document.createElement("div");
@@ -5491,7 +5604,7 @@
         toast.classList.remove("show");
         setTimeout(() => toast.remove(), 250);
       }, 1200);
-      setTimeout(() => overlay.remove(), 260);
+      setTimeout(() => closeSettings(), 260);
     };
 
     btnWrap.appendChild(cancelBtn);
@@ -5502,18 +5615,13 @@
 
     overlay.appendChild(panel);
     overlay.addEventListener("click", (e) => {
-      if (e.target === overlay) overlay.remove();
+      if (e.target === overlay) closeSettings();
     });
-    document.addEventListener(
-      "keydown",
-      function onEsc(e) {
-        if (e.key === "Escape") {
-          overlay.remove();
-          document.removeEventListener("keydown", onEsc);
-        }
-      },
-      { once: false }
-    );
+    removeSettingsEscHandler();
+    settingsEscHandler = function (e) {
+      if (e.key === "Escape") closeSettings();
+    };
+    document.addEventListener("keydown", settingsEscHandler);
     document.documentElement.appendChild(overlay);
     setTimeout(() => keywordsInput.focus(), 30);
   }
@@ -6109,8 +6217,17 @@
           requestInfo.responseBody = null;
           addRequestToList(requestInfo);
 
-          // 克隆响应以便读取 body（先 text 再 JSON.parse，兼容非 JSON）
-          const clonedResponse = response.clone();
+          // 克隆响应以便读取 body（先 text 再 JSON.parse，兼容非 JSON）。
+          // clone 失败属于「响应体采集失败」，不能冒泡到外层 catch，
+          // 否则会把已经成功上屏的 2xx 记录改成 ERROR（且 _listed 去重后 UI 不更新）。
+          let clonedResponse = null;
+          try {
+            clonedResponse = response.clone();
+          } catch (e) {
+            requestInfo.responseBody = "[无法克隆响应体]";
+            updateRequestInList(requestInfo);
+            return response;
+          }
           clonedResponse
             .text()
             .then((text) => {
@@ -6126,12 +6243,18 @@
           return response;
         })
         .catch((error) => {
+          // 这里只会收到原始 fetch 失败（或上游 .then 的意外异常）。
+          // 若记录已经上屏，必须原地更新，不能只调用 addRequestToList（会被 _listed 直接忽略）。
           requestInfo.status = "ERROR";
           // 提供更详细的错误信息
           const errorMessage = error?.message || "[未知Fetch错误]";
           requestInfo.responseBody = `[Fetch错误] ${errorMessage}`;
           requestInfo.duration = performance.now() - startTime;
-          addRequestToList(requestInfo);
+          if (requestInfo._listed) {
+            updateRequestInList(requestInfo);
+          } else {
+            addRequestToList(requestInfo);
+          }
           // 同时将错误信息添加到控制台
           addConsoleLog("error", `Fetch错误: ${errorMessage}`, requestInfo.url);
           throw error;
@@ -6250,46 +6373,146 @@
   }
 
   // ========== list.js ==========
-  // 序列化历史用于落盘：超长 body 截断为前缀 + 标注；内存 requestHistory 保持完整
+  // 单条历史序列化：超长 body 截断为前缀 + 标注；内存 requestHistory 保持完整
   // 注意：截断后仍是字符串，恢复历史时详情页可正常按文本展示
+  function serializeHistoryItem(item) {
+    const copy = { ...item };
+    const truncate = (val) => {
+      if (typeof val === "string") {
+        if (val.length <= BODY_PERSIST_MAX_CHARS) return val;
+        return (
+          val.slice(0, BODY_PERSIST_MAX_CHARS) +
+          `\n\n[已省略，原始长度 ${val.length} 字符]`
+        );
+      }
+      if (val && typeof val === "object") {
+        try {
+          const s = JSON.stringify(val);
+          if (s.length > BODY_PERSIST_MAX_CHARS) {
+            // 必须返回截断后的字符串：原实现虽检测了长度却仍返回完整对象，
+            // 导致 obj 形态的明文/密文根本不截断。
+            return (
+              s.slice(0, BODY_PERSIST_MAX_CHARS) +
+              `\n\n[已省略，原始长度 ${s.length} 字符]`
+            );
+          }
+        } catch (e) {}
+      }
+      return val;
+    };
+    copy.requestBody = truncate(copy.requestBody);
+    copy.responseBody = truncate(copy.responseBody);
+    // 解密明文随历史一起落盘：重新打开页面后无需会话密钥也能查看明文
+    if (copy.requestBodyPlain != null) copy.requestBodyPlain = truncate(copy.requestBodyPlain);
+    if (copy.responseBodyPlain != null) copy.responseBodyPlain = truncate(copy.responseBodyPlain);
+    // 去掉仅用于采集去重/中止结算的运行时字段，避免落盘后干扰恢复
+    delete copy._sent;
+    delete copy._finished;
+    delete copy._listed;
+    delete copy._startTime;
+    // 解密缓存含会话密钥与完整明文，绝不能落盘（恢复时会重新按需解密）；
+    // _decryptSession 里的 RSA 私钥字段含 BigInt，序列化会直接抛错，必须剔除。
+    delete copy._decryptCache;
+    delete copy._decryptSession;
+    // 已省略的条目在恢复后提示
+    copy._persisted = true;
+    return copy;
+  }
+
+  // 单条序列化结果缓存：仅当 请求体/响应体/明文 的引用变化时才重新序列化。
+  // 历史 100 条、body 各 50KB 时，全量 stringify 每次可达数 MB，流量大时会周期性卡顿。
+  const historyItemJsonCache = new WeakMap();
+
   function serializeHistoryForPersist(history) {
-    return history.map((item) => {
-      const copy = { ...item };
-      const truncate = (val) => {
-        if (typeof val === "string") {
-          if (val.length <= BODY_PERSIST_MAX_CHARS) return val;
-          return (
-            val.slice(0, BODY_PERSIST_MAX_CHARS) +
-            `\n\n[已省略，原始长度 ${val.length} 字符]`
-          );
+    const parts = [];
+    let totalChars = 0;
+    let budgetExceeded = false;
+    for (let i = 0; i < history.length; i++) {
+      const item = history[i];
+      if (!item || typeof item !== "object") {
+        parts.push("null");
+        continue;
+      }
+      const cached = historyItemJsonCache.get(item);
+      let json = null;
+      if (
+        cached &&
+        cached.status === item.status &&
+        cached.duration === item.duration &&
+        cached.requestBody === item.requestBody &&
+        cached.responseBody === item.responseBody &&
+        cached.requestBodyPlain === item.requestBodyPlain &&
+        cached.responseBodyPlain === item.responseBodyPlain &&
+        cached.headers === item.headers &&
+        cached.responseHeaders === item.responseHeaders
+      ) {
+        json = cached.json;
+      }
+      if (json == null) {
+        try {
+          json = JSON.stringify(serializeHistoryItem(item));
+        } catch (e) {
+          json = "null";
         }
-        if (val && typeof val === "object") {
+        historyItemJsonCache.set(item, {
+          status: item.status,
+          duration: item.duration,
+          requestBody: item.requestBody,
+          responseBody: item.responseBody,
+          requestBodyPlain: item.requestBodyPlain,
+          responseBodyPlain: item.responseBodyPlain,
+          headers: item.headers,
+          responseHeaders: item.responseHeaders,
+          json: json,
+        });
+      }
+
+      // 总预算保护：累计超过预算后，后续条目只保留精简摘要（最近的在最前，优先保留）
+      totalChars += json.length;
+      if (!budgetExceeded && totalChars > HISTORY_PERSIST_TOTAL_MAX_CHARS) {
+        budgetExceeded = true;
+        // 当前这条本身已超预算：替换为精简版，避免单条就撑爆存储
+        if (json.length > BODY_PERSIST_MAX_CHARS) {
           try {
-            const s = JSON.stringify(val);
-            if (s.length > BODY_PERSIST_MAX_CHARS) {
-              return (
-                s.slice(0, BODY_PERSIST_MAX_CHARS) +
-                `\n\n[已省略，原始长度 ${s.length} 字符]`
-              );
-            }
-          } catch (e) {}
+            json = JSON.stringify({
+              id: item.id,
+              url: item.url,
+              method: item.method,
+              status: item.status,
+              duration: item.duration,
+              timestamp: item.timestamp,
+              headers: item.headers || {},
+              responseHeaders: item.responseHeaders || {},
+              requestBody: "[超出历史落盘预算，已省略]",
+              responseBody: "[超出历史落盘预算，已省略]",
+              _persisted: true,
+            });
+          } catch (e) {
+            /* 保持原 json */
+          }
         }
-        return val;
-      };
-      copy.requestBody = truncate(copy.requestBody);
-      copy.responseBody = truncate(copy.responseBody);
-      // 解密明文随历史一起落盘：重新打开页面后无需会话密钥也能查看明文
-      if (copy.requestBodyPlain != null) copy.requestBodyPlain = truncate(copy.requestBodyPlain);
-      if (copy.responseBodyPlain != null) copy.responseBodyPlain = truncate(copy.responseBodyPlain);
-      // 去掉仅用于采集去重/中止结算的运行时字段，避免落盘后干扰恢复
-      delete copy._sent;
-      delete copy._finished;
-      delete copy._listed;
-      delete copy._startTime;
-      // 已省略的条目在恢复后提示
-      copy._persisted = true;
-      return copy;
-    });
+      } else if (budgetExceeded) {
+        try {
+          json = JSON.stringify({
+            id: item.id,
+            url: item.url,
+            method: item.method,
+            status: item.status,
+            duration: item.duration,
+            timestamp: item.timestamp,
+            headers: item.headers || {},
+            responseHeaders: item.responseHeaders || {},
+            requestBody: "[超出历史落盘预算，已省略]",
+            responseBody: "[超出历史落盘预算，已省略]",
+            _persisted: true,
+          });
+        } catch (e) {
+          /* 保持原 json */
+        }
+      }
+      parts.push(json);
+    }
+    return "[" + parts.join(",") + "]";
   }
 
   function schedulePersistRequestHistory() {
@@ -6299,7 +6522,7 @@
       try {
         GM_setValue(
           "apiRequestHistory",
-          JSON.stringify(serializeHistoryForPersist(requestHistory))
+          serializeHistoryForPersist(requestHistory)
         );
       } catch (e) {
         console.error("保存请求历史失败:", e);
@@ -6329,7 +6552,7 @@
     try {
       GM_setValue(
         "apiRequestHistory",
-        JSON.stringify(serializeHistoryForPersist(requestHistory))
+        serializeHistoryForPersist(requestHistory)
       );
     } catch (e) {
       console.error("保存请求历史失败:", e);
@@ -6431,11 +6654,14 @@
     if (reqEnc || respEnc) {
       const lock = doc.createElement("span");
       const decryptable = canDecryptForUrl(request.url);
+      const autoDecryptOff = decryptable && !isAutoDecryptEnabled();
       lock.className = "enc-tag" + (decryptable ? " decrypted" : "");
       lock.textContent = "🔒";
-      lock.title = decryptable
-        ? "含加密字段（打开详情可解密）"
-        : "含加密字段（该环境未配置私钥）";
+      lock.title = !decryptable
+        ? "含加密字段（该环境未配置私钥）"
+        : autoDecryptOff
+        ? "含加密字段（已关闭自动解密，可在设置中开启）"
+        : "含加密字段（打开详情可解密）";
       item.appendChild(lock);
     }
 
@@ -6477,7 +6703,7 @@
     return item;
   }
 
-  // 更新列表顶部计数（总条数 / 当前展示条数）
+  // 更新列表顶部计数（列表展示上限已与历史容量一致，直接显示总数）
   function updateRequestCounter() {
     if (!monitorWindow || monitorWindow.closed) return;
     const counter = monitorWindow.document.getElementById("req-counter");
@@ -7483,6 +7709,9 @@
         }
       } else if (dec && dec.noSession) {
         typeBadgeSlot.appendChild(createDetailBadge(doc, "缺少会话密钥", "failed"));
+      } else if (dec && dec.autoDecryptOff) {
+        // autoDecryptOff 同时带 error 文案，必须优先于通用「解密失败」
+        typeBadgeSlot.appendChild(createDetailBadge(doc, "已关闭自动解密", "encrypted"));
       } else if (dec && dec.error) {
         typeBadgeSlot.appendChild(createDetailBadge(doc, "解密失败", "failed"));
       } else if (!canDecryptForUrl(options.url || window.location.href)) {
@@ -7700,7 +7929,9 @@
       if (hasEnc && !hasPlain && dec && dec.error) {
         const note = doc.createElement("div");
         note.className = "detail-decrypt-error";
-        note.textContent = "解密未成功：" + dec.error;
+        note.textContent = dec.autoDecryptOff
+          ? dec.error
+          : "解密未成功：" + dec.error;
         bodyWrap.appendChild(note);
       }
     }
@@ -7794,12 +8025,13 @@
   }
 
   // 详情标签栏（概览标签之间切换；同一请求内保持）
+  // 返回的 bar 上挂 `_apiMonButtons`，供局部刷新时更新 hint / dot。
   function buildDetailTabs(doc, items, activeId) {
     const bar = doc.createElement("div");
     bar.className = "detail-tabbar";
     const buttons = {};
     const targetId = activeId || (items[0] && items[0].id);
-    items.forEach((item, index) => {
+    items.forEach((item) => {
       const btn = doc.createElement("button");
       btn.className = "detail-tab" + (item.id === targetId ? " active" : "");
       const label = doc.createElement("span");
@@ -7827,7 +8059,56 @@
       bar.appendChild(btn);
       buttons[item.id] = btn;
     });
+    bar._apiMonButtons = buttons;
     return bar;
+  }
+
+  // 更新单个标签按钮的 hint / dot（局部刷新用）
+  function updateDetailTabButton(btn, hint, showDot) {
+    if (!btn) return;
+    let hintEl = btn.querySelector(".tab-count");
+    if (hint) {
+      if (!hintEl) {
+        hintEl = btn.ownerDocument.createElement("span");
+        hintEl.className = "tab-count";
+        btn.appendChild(hintEl);
+      }
+      hintEl.textContent = hint;
+    } else if (hintEl && hintEl.parentNode) {
+      hintEl.parentNode.removeChild(hintEl);
+    }
+    let dotEl = btn.querySelector(".tab-dot");
+    if (showDot && !dotEl) {
+      dotEl = btn.ownerDocument.createElement("span");
+      dotEl.className = "tab-dot";
+      btn.appendChild(dotEl);
+    } else if (!showDot && dotEl && dotEl.parentNode) {
+      dotEl.parentNode.removeChild(dotEl);
+    }
+  }
+
+  // 详情底部提示文案（初次渲染与局部刷新共用）
+  function buildDetailFootnoteText(reqEnc, respEnc, reqDecrypt, respDecrypt, sessionState) {
+    const hints = [];
+    hints.push("↑/↓ 切换请求，Esc 关闭");
+    if (reqEnc || respEnc) {
+      // 优先级：已解密 > 关闭自动解密 > 私钥问题 > 缺会话密钥 > 其它失败
+      const keyProblem =
+        (reqDecrypt.error && /私钥|配对/.test(reqDecrypt.error)) ||
+        (respDecrypt.error && /私钥|配对/.test(respDecrypt.error));
+      if (reqDecrypt.ok || respDecrypt.ok) {
+        hints.push("点「加密」可查看原始密文，点「美化」切换树形视图");
+      } else if (reqDecrypt.autoDecryptOff || respDecrypt.autoDecryptOff) {
+        hints.push("已关闭「自动解密」：可在设置中开启，或使用「加解密工具」手动解密");
+      } else if (keyProblem) {
+        hints.push("私钥不可用：请在设置中粘贴当前环境对应的 RSA 私钥");
+      } else if (sessionState === "no-session") {
+        hints.push("响应解密需要该请求的会话密钥：请在页面发起请求前开启监控");
+      } else if (sessionState === "error" || reqDecrypt.error || respDecrypt.error) {
+        hints.push("解密未成功，原因见对应标签内的提示");
+      }
+    }
+    return hints.join(" · ");
   }
 
   // 详情 body 内容摘要（Tag / 字段数 / 大小），用于标签提示
@@ -7887,9 +8168,271 @@
     scrollRequestItemIntoView(target.id);
   }
 
+  // 详情抽屉的渲染状态（detailViewState 声明在 constants.js）：
+  // 仅用于「同一请求内容更新」时的局部刷新，关闭抽屉或切换请求时清空。
+
+  // 会话密钥状态（影响响应能否解密）
+  function computeSessionState(respEnc, respDecrypt) {
+    if (!respEnc) return "";
+    if (respDecrypt.ok) return "";
+    if (respDecrypt.noSession) return "no-session";
+    return "error";
+  }
+
+  // 请求体面板内容（首次渲染与局部刷新共用）
+  function buildRequestPaneContent(doc, request, reqDecrypt, pair) {
+    return createBodyCard(doc, "请求体", request.requestBody, {
+      emptyText: "该请求没有请求体",
+      decrypt: reqDecrypt,
+      // 实际生效的密钥组（多密钥自动识别）
+      signer: pair.signer,
+      url: request.url,
+      env: guessEnvByUrl(request.url),
+    });
+  }
+
+  // 响应体面板内容
+  function buildResponsePaneContent(doc, request, respDecrypt) {
+    return createBodyCard(doc, "响应体", request.responseBody, {
+      emptyText: "该请求没有响应体",
+      decrypt: respDecrypt,
+      url: request.url,
+    });
+  }
+
+  // Header 面板内容（请求头 + 响应头）
+  function buildHeaderPaneContent(doc, reqHeaders, respHeaders) {
+    const frag = doc.createDocumentFragment();
+    const headerCount =
+      Object.keys(reqHeaders).length + Object.keys(respHeaders).length;
+    if (headerCount === 0) {
+      const empty = doc.createElement("div");
+      empty.className = "detail-empty";
+      empty.textContent = "未采集到请求头/响应头";
+      frag.appendChild(empty);
+      return frag;
+    }
+
+    const reqCard = doc.createElement("div");
+    reqCard.className = "detail-card";
+    const reqHead = doc.createElement("div");
+    reqHead.className = "detail-card-head";
+    const reqTitle = doc.createElement("span");
+    reqTitle.className = "detail-card-title";
+    reqTitle.textContent = "请求头";
+    reqHead.appendChild(reqTitle);
+    reqHead.appendChild(
+      createDetailBadge(doc, String(Object.keys(reqHeaders).length) + " 项", "")
+    );
+    const reqBody = doc.createElement("div");
+    reqBody.className = "detail-card-body";
+    reqBody.appendChild(
+      createKeyValuePanel(doc, reqHeaders, { emptyText: "无请求头" })
+    );
+    reqCard.appendChild(reqHead);
+    reqCard.appendChild(reqBody);
+    frag.appendChild(reqCard);
+
+    const respCard = doc.createElement("div");
+    respCard.className = "detail-card";
+    respCard.style.marginTop = "12px";
+    const respHead = doc.createElement("div");
+    respHead.className = "detail-card-head";
+    const respTitle = doc.createElement("span");
+    respTitle.className = "detail-card-title";
+    respTitle.textContent = "响应头";
+    respHead.appendChild(respTitle);
+    respHead.appendChild(
+      createDetailBadge(doc, String(Object.keys(respHeaders).length) + " 项", "")
+    );
+    const respBody = doc.createElement("div");
+    respBody.className = "detail-card-body";
+    respBody.appendChild(
+      createKeyValuePanel(doc, respHeaders, { emptyText: "无响应头" })
+    );
+    respCard.appendChild(respHead);
+    respCard.appendChild(respBody);
+    frag.appendChild(respCard);
+    return frag;
+  }
+
+  // 工具栏标题区（标题 + 方法 + 状态徽章）
+  function fillDetailTitle(doc, titleWrap, request) {
+    titleWrap.innerHTML = "";
+    const titleEl = doc.createElement("span");
+    titleEl.className = "detail-toolbar-title";
+    titleEl.textContent = "请求详情";
+    titleWrap.appendChild(titleEl);
+
+    const methodTag = doc.createElement("span");
+    const methodUpper = String(request.method || "GET").toUpperCase();
+    methodTag.className = "detail-badge";
+    methodTag.textContent = methodUpper;
+    methodTag.style.background =
+      methodUpper === "GET"
+        ? "#e8f5e9"
+        : methodUpper === "POST"
+        ? "#e3f2fd"
+        : methodUpper === "DELETE"
+        ? "#fdecea"
+        : "#f1f5f9";
+    methodTag.style.color =
+      methodUpper === "GET"
+        ? "#2e7d32"
+        : methodUpper === "POST"
+        ? "#1565c0"
+        : methodUpper === "DELETE"
+        ? "#c62828"
+        : "#374151";
+    titleWrap.appendChild(methodTag);
+
+    if (request.status != null) {
+      const statusTag = doc.createElement("span");
+      statusTag.className = "detail-badge";
+      const tone = getStatusTone(request.status);
+      statusTag.textContent = String(request.status);
+      statusTag.style.background =
+        tone === "ok" ? "#e8f5e9" : tone === "warn" ? "#fff8e6" : tone === "err" ? "#fdecea" : "#eef2f7";
+      statusTag.style.color =
+        tone === "ok" ? "#2e7d32" : tone === "warn" ? "#a16207" : tone === "err" ? "#c62828" : "#64748b";
+      titleWrap.appendChild(statusTag);
+    }
+  }
+
+  // 同一请求的局部刷新：响应体异步到达 / 请求体延迟读取时调用。
+  // 只替换内容真正变化的区域，保留当前标签页、JSON 树展开状态与滚动位置，
+  // 也避免重复执行 RSA/GCM 解密（decryptPairOnDemand 内部已按 body 引用缓存）。
+  function refreshOpenRequestDetails(request) {
+    const state = detailViewState;
+    if (!state || state.requestId !== request.id) return false;
+    if (!monitorWindow || monitorWindow.closed) return false;
+    const detailPanel = monitorWindow.document.getElementById("api-detail-panel");
+    if (!detailPanel || !detailPanel.classList.contains("open")) return false;
+
+    const doc = monitorWindow.document;
+    // 每次刷新使用最新解密配置
+    applyDecryptConfig(getDecryptConfig());
+
+    const pair = decryptPairOnDemand(request);
+    const reqDecrypt = buildRequestBodyDecrypt(request, pair);
+    const respDecrypt = buildResponseBodyDecrypt(request, pair);
+    const reqHeaders = request.headers || {};
+    const respHeaders = request.responseHeaders || {};
+    const reqEnc = bodyHasEncFields(request.requestBody);
+    const respEnc = bodyHasEncFields(request.responseBody);
+    const headerCount =
+      Object.keys(reqHeaders).length + Object.keys(respHeaders).length;
+
+    const reqDesc = describeBody(reqDecrypt.ok ? reqDecrypt.plain : request.requestBody);
+    const respDesc = describeBody(respDecrypt.ok ? respDecrypt.plain : request.responseBody);
+
+    // body 引用变化（异步补全）或解密结果变化（改配置后重新解密）都要重建面板。
+    // 注意不能直接用 reqDecrypt 对象比较：未加密 body 时它是每次新建的
+    // `{ ok: false }`，用明文引用比较才稳定。
+    const reqPlainRef = reqDecrypt.ok ? reqDecrypt.plain : null;
+    const respPlainRef = respDecrypt.ok ? respDecrypt.plain : null;
+    const reqChanged =
+      state.reqBodyRef !== request.requestBody || state.reqPlainRef !== reqPlainRef;
+    const respChanged =
+      state.respBodyRef !== request.responseBody || state.respPlainRef !== respPlainRef;
+
+    // 请求体（如 Request.clone().text() 稍后到达）
+    if (reqChanged) {
+      state.reqPane.innerHTML = "";
+      state.reqPane.appendChild(
+        buildRequestPaneContent(doc, request, reqDecrypt, pair)
+      );
+      state.reqBodyRef = request.requestBody;
+      state.reqPlainRef = reqPlainRef;
+    }
+
+    // 响应体（最常见：响应头先上屏，body 稍后补全）
+    if (respChanged) {
+      state.respPane.innerHTML = "";
+      state.respPane.appendChild(
+        buildResponsePaneContent(doc, request, respDecrypt)
+      );
+      state.respBodyRef = request.responseBody;
+      state.respPlainRef = respPlainRef;
+    }
+
+    // Header
+    if (
+      state.reqHeadersRef !== reqHeaders ||
+      state.respHeadersRef !== respHeaders
+    ) {
+      state.headerPane.innerHTML = "";
+      state.headerPane.appendChild(
+        buildHeaderPaneContent(doc, reqHeaders, respHeaders)
+      );
+      state.reqHeadersRef = reqHeaders;
+      state.respHeadersRef = respHeaders;
+    }
+
+    // 标签提示 / 加密圆点
+    const buttons = state.tabBar._apiMonButtons || {};
+    updateDetailTabButton(buttons.request, reqDesc.hint, reqEnc);
+    updateDetailTabButton(buttons.response, respDesc.hint, respEnc);
+    updateDetailTabButton(
+      buttons.headers,
+      headerCount ? String(headerCount) : "",
+      false
+    );
+
+    // 概要卡
+    const nextSummary = buildRequestSummaryCard(doc, request, {
+      request: reqDecrypt,
+      response: respDecrypt,
+    });
+    if (state.summaryEl && state.summaryEl.parentNode) {
+      state.summaryEl.parentNode.replaceChild(nextSummary, state.summaryEl);
+    }
+    state.summaryEl = nextSummary;
+
+    // 工具栏状态徽章
+    if (state.titleWrap) fillDetailTitle(doc, state.titleWrap, request);
+
+    // 底部提示
+    const sessionState = computeSessionState(respEnc, respDecrypt);
+    if (state.footnoteEl) {
+      state.footnoteEl.textContent = buildDetailFootnoteText(
+        reqEnc,
+        respEnc,
+        reqDecrypt,
+        respDecrypt,
+        sessionState
+      );
+    }
+
+    // 更新「复制详情」使用的上下文（按钮闭包读取这里，避免复制到旧内容）
+    state.reqDecrypt = reqDecrypt;
+    state.respDecrypt = respDecrypt;
+    state.pair = pair;
+    if (state.copyAllBtn) {
+      state.copyAllBtn.title =
+        reqDecrypt.ok || respDecrypt.ok
+          ? "复制 URL、请求体（明文）、响应体（明文）与 Header"
+          : "复制 URL、请求体、响应体与 Header";
+    }
+    return true;
+  }
+
+  // 设置保存后调用：清掉打开中的请求解密缓存并重新渲染详情
+  function refreshDetailAfterConfigChange() {
+    if (currentlyOpenRequestId == null) return;
+    const info = requestHistory.find((r) => r.id === currentlyOpenRequestId);
+    if (!info) return;
+    info._decryptCache = null;
+    // 重新解密后明文缓存也应失效（密钥可能变了）
+    delete info.requestBodyPlain;
+    delete info.responseBodyPlain;
+    showRequestDetails(info, { force: true });
+  }
+
   // 显示请求详情（右侧抽屉，再次点击同一项不关闭）
   // 布局：固定工具栏 → 概要卡 → 视图标签（请求体/响应体/Header）
-  // options.force === true 时对同一请求也重建内容（异步补全 body 后刷新用）
+  // options.force === true：异步补全 body 后要求刷新同一请求。
+  //   优先局部刷新（保留标签页 / 树展开 / 滚动位置），仅在无法局部刷新时整块重建。
   function showRequestDetails(request, options) {
     options = options || {};
     if (!monitorWindow || monitorWindow.closed) {
@@ -7907,9 +8450,17 @@
       scrollRequestItemIntoView(request.id);
       return;
     }
+    // 同一项 + 要求刷新：先尝试局部刷新，成功就不破坏用户当前视图
+    if (sameRequest && options.force && refreshOpenRequestDetails(request)) {
+      scrollRequestItemIntoView(request.id);
+      return;
+    }
 
     currentlyOpenRequestId = request.id;
     if (!sameRequest) updateRequestList();
+
+    // 即将整块重建，旧渲染状态立即失效（避免渲染中途异常后局部刷新操作已卸载节点）
+    detailViewState = null;
 
     const doc = monitorWindow.document;
 
@@ -7936,12 +8487,7 @@
       Object.keys(reqHeaders).length + Object.keys(respHeaders).length;
 
     // 会话密钥状态（影响响应能否解密）
-    const sessionState = (() => {
-      if (!respEnc) return "";
-      if (respDecrypt.ok) return "";
-      if (respDecrypt.noSession) return "no-session";
-      return "error";
-    })();
+    const sessionState = computeSessionState(respEnc, respDecrypt);
 
     // 默认标签：响应体有内容时优先（加密接口主要看响应）；
     // 若两者都有加密字段，也优先响应体；请求体为空则退到响应体/Header
@@ -7954,76 +8500,15 @@
     // ---- 视图容器 ----
     const reqPane = doc.createElement("div");
     reqPane.className = "detail-pane" + (defaultTab === "request" ? " active" : "");
-    reqPane.appendChild(
-      createBodyCard(doc, "请求体", request.requestBody, {
-        emptyText: "该请求没有请求体",
-        decrypt: reqDecrypt,
-        // 实际生效的密钥组（多密钥自动识别）
-        signer: pair.signer,
-        url: request.url,
-        env: guessEnvByUrl(request.url),
-      })
-    );
+    reqPane.appendChild(buildRequestPaneContent(doc, request, reqDecrypt, pair));
 
     const respPane = doc.createElement("div");
     respPane.className = "detail-pane" + (defaultTab === "response" ? " active" : "");
-    respPane.appendChild(
-      createBodyCard(doc, "响应体", request.responseBody, {
-        emptyText: "该请求没有响应体",
-        decrypt: respDecrypt,
-        url: request.url,
-      })
-    );
+    respPane.appendChild(buildResponsePaneContent(doc, request, respDecrypt));
 
     const headerPane = doc.createElement("div");
     headerPane.className = "detail-pane" + (defaultTab === "headers" ? " active" : "");
-    if (headerCount === 0) {
-      const empty = doc.createElement("div");
-      empty.className = "detail-empty";
-      empty.textContent = "未采集到请求头/响应头";
-      headerPane.appendChild(empty);
-    } else {
-      const reqCard = doc.createElement("div");
-      reqCard.className = "detail-card";
-      const reqHead = doc.createElement("div");
-      reqHead.className = "detail-card-head";
-      const reqTitle = doc.createElement("span");
-      reqTitle.className = "detail-card-title";
-      reqTitle.textContent = "请求头";
-      reqHead.appendChild(reqTitle);
-      reqHead.appendChild(
-        createDetailBadge(doc, String(Object.keys(reqHeaders).length) + " 项", "")
-      );
-      const reqBody = doc.createElement("div");
-      reqBody.className = "detail-card-body";
-      reqBody.appendChild(
-        createKeyValuePanel(doc, reqHeaders, { emptyText: "无请求头" })
-      );
-      reqCard.appendChild(reqHead);
-      reqCard.appendChild(reqBody);
-      headerPane.appendChild(reqCard);
-
-      const respCard = doc.createElement("div");
-      respCard.className = "detail-card";
-      respCard.style.marginTop = "12px";
-      const respHead = doc.createElement("div");
-      respHead.className = "detail-card-head";
-      const respTitle = doc.createElement("span");
-      respTitle.className = "detail-card-title";
-      respTitle.textContent = "响应头";
-      respHead.appendChild(respTitle);
-      respHead.appendChild(
-        createDetailBadge(doc, String(Object.keys(respHeaders).length) + " 项", "")
-      );
-      const respBody = doc.createElement("div");
-      respBody.className = "detail-card-body";
-      respBody.appendChild(
-        createKeyValuePanel(doc, respHeaders, { emptyText: "无响应头" })
-      );
-      respCard.appendChild(respHead);
-      respCard.appendChild(respBody);
-      headerPane.appendChild(respCard);
-    }
+    headerPane.appendChild(buildHeaderPaneContent(doc, reqHeaders, respHeaders));
 
     // ---- 标签栏 ----
     const tabBar = buildDetailTabs(doc, [
@@ -8066,42 +8551,7 @@
 
     const titleWrap = doc.createElement("div");
     titleWrap.style.cssText = "display:flex;align-items:center;gap:8px;min-width:0;";
-    const titleEl = doc.createElement("span");
-    titleEl.className = "detail-toolbar-title";
-    titleEl.textContent = "请求详情";
-    titleWrap.appendChild(titleEl);
-    const methodTag = doc.createElement("span");
-    const methodUpper = String(request.method || "GET").toUpperCase();
-    methodTag.className = "detail-badge";
-    methodTag.textContent = methodUpper;
-    methodTag.style.background =
-      methodUpper === "GET"
-        ? "#e8f5e9"
-        : methodUpper === "POST"
-        ? "#e3f2fd"
-        : methodUpper === "DELETE"
-        ? "#fdecea"
-        : "#f1f5f9";
-    methodTag.style.color =
-      methodUpper === "GET"
-        ? "#2e7d32"
-        : methodUpper === "POST"
-        ? "#1565c0"
-        : methodUpper === "DELETE"
-        ? "#c62828"
-        : "#374151";
-    titleWrap.appendChild(methodTag);
-    if (request.status != null) {
-      const statusTag = doc.createElement("span");
-      statusTag.className = "detail-badge";
-      const tone = getStatusTone(request.status);
-      statusTag.textContent = String(request.status);
-      statusTag.style.background =
-        tone === "ok" ? "#e8f5e9" : tone === "warn" ? "#fff8e6" : tone === "err" ? "#fdecea" : "#eef2f7";
-      statusTag.style.color =
-        tone === "ok" ? "#2e7d32" : tone === "warn" ? "#a16207" : tone === "err" ? "#c62828" : "#64748b";
-      titleWrap.appendChild(statusTag);
-    }
+    fillDetailTitle(doc, titleWrap, request);
     toolbar.appendChild(titleWrap);
 
     const toolbarActions = doc.createElement("div");
@@ -8110,11 +8560,18 @@
     const copyAllBtn = doc.createElement("button");
     copyAllBtn.className = "detail-btn";
     copyAllBtn.textContent = "复制详情";
-    const anyDecrypted = reqDecrypt.ok || respDecrypt.ok;
-    copyAllBtn.title = anyDecrypted
-      ? "复制 URL、请求体（明文）、响应体（明文）与 Header"
-      : "复制 URL、请求体、响应体与 Header";
+    copyAllBtn.title =
+      reqDecrypt.ok || respDecrypt.ok
+        ? "复制 URL、请求体（明文）、响应体（明文）与 Header"
+        : "复制 URL、请求体、响应体与 Header";
     copyAllBtn.addEventListener("click", () => {
+      // 局部刷新后解密结果可能已更新：优先取当前详情状态里的结果
+      const st =
+        detailViewState && detailViewState.requestId === request.id
+          ? detailViewState
+          : null;
+      const reqD = st ? st.reqDecrypt : reqDecrypt;
+      const respD = st ? st.respDecrypt : respDecrypt;
       // 已解密的报文优先复制明文
       const bodyForCopy = (dec, raw) => (dec && dec.ok ? dec.plain : raw);
       const payload = {
@@ -8124,9 +8581,9 @@
         duration: request.duration,
         timestamp: request.timestamp,
         requestHeaders: request.headers || {},
-        requestBody: bodyForCopy(reqDecrypt, request.requestBody),
+        requestBody: bodyForCopy(reqD, request.requestBody),
         responseHeaders: request.responseHeaders || {},
-        responseBody: bodyForCopy(respDecrypt, request.responseBody),
+        responseBody: bodyForCopy(respD, request.responseBody),
       };
       let text;
       try {
@@ -8152,40 +8609,53 @@
     toolbar.appendChild(toolbarActions);
 
     detailPanel.appendChild(toolbar);
-    detailPanel.appendChild(
-      buildRequestSummaryCard(doc, request, { request: reqDecrypt, response: respDecrypt })
-    );
+    const summaryEl = buildRequestSummaryCard(doc, request, {
+      request: reqDecrypt,
+      response: respDecrypt,
+    });
+    detailPanel.appendChild(summaryEl);
     detailPanel.appendChild(tabBar);
     detailPanel.appendChild(panesWrap);
 
     const footnote = doc.createElement("div");
     footnote.className = "detail-footnote";
-    const hints = [];
-    hints.push("↑/↓ 切换请求，Esc 关闭");
-    if (reqEnc || respEnc) {
-      // 优先级：已解密 > 私钥问题 > 缺会话密钥 > 其它失败
-      const keyProblem =
-        (reqDecrypt.error && /私钥|配对/.test(reqDecrypt.error)) ||
-        (respDecrypt.error && /私钥|配对/.test(respDecrypt.error));
-      if (reqDecrypt.ok || respDecrypt.ok) {
-        hints.push("点「加密」可查看原始密文，点「美化」切换树形视图");
-      } else if (keyProblem) {
-        hints.push("私钥不可用：请在设置中粘贴当前环境对应的 RSA 私钥");
-      } else if (sessionState === "no-session") {
-        hints.push("响应解密需要该请求的会话密钥：请在页面发起请求前开启监控");
-      } else if (sessionState === "error" || reqDecrypt.error || respDecrypt.error) {
-        hints.push("解密未成功，原因见对应标签内的提示");
-      }
-    }
-    footnote.textContent = hints.join(" · ");
+    footnote.textContent = buildDetailFootnoteText(
+      reqEnc,
+      respEnc,
+      reqDecrypt,
+      respDecrypt,
+      sessionState
+    );
     detailPanel.appendChild(footnote);
 
     if (backToTopBtn) {
       detailPanel.appendChild(backToTopBtn);
     }
 
-    // 首次打开滚动到顶部；异步补全刷新时保持当前位置
-    if (!options.force) detailPanel.scrollTop = 0;
+    // 记录渲染状态：同一请求内容稍后补全时做局部刷新（见 refreshOpenRequestDetails）
+    detailViewState = {
+      requestId: request.id,
+      reqPane: reqPane,
+      respPane: respPane,
+      headerPane: headerPane,
+      tabBar: tabBar,
+      summaryEl: summaryEl,
+      footnoteEl: footnote,
+      titleWrap: titleWrap,
+      copyAllBtn: copyAllBtn,
+      reqBodyRef: request.requestBody,
+      respBodyRef: request.responseBody,
+      reqPlainRef: reqDecrypt.ok ? reqDecrypt.plain : null,
+      respPlainRef: respDecrypt.ok ? respDecrypt.plain : null,
+      reqHeadersRef: reqHeaders,
+      respHeadersRef: respHeaders,
+      reqDecrypt: reqDecrypt,
+      respDecrypt: respDecrypt,
+      pair: pair,
+    };
+
+    // 首次打开滚动到顶部；局部刷新不走这里
+    detailPanel.scrollTop = 0;
     openDetailDrawer();
   }
 
@@ -8209,6 +8679,7 @@
   function clearHistory() {
     requestHistory = [];
     consoleLogs = []; // 清空控制台日志
+    pendingConsoleLogs = []; // 丢弃尚未渲染的日志，避免清空后又冒出来
 
     // 立即清除落盘历史并取消 pending debounce
     persistRequestHistoryNow("[]");

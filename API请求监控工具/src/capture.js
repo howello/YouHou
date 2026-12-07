@@ -258,8 +258,17 @@
           requestInfo.responseBody = null;
           addRequestToList(requestInfo);
 
-          // 克隆响应以便读取 body（先 text 再 JSON.parse，兼容非 JSON）
-          const clonedResponse = response.clone();
+          // 克隆响应以便读取 body（先 text 再 JSON.parse，兼容非 JSON）。
+          // clone 失败属于「响应体采集失败」，不能冒泡到外层 catch，
+          // 否则会把已经成功上屏的 2xx 记录改成 ERROR（且 _listed 去重后 UI 不更新）。
+          let clonedResponse = null;
+          try {
+            clonedResponse = response.clone();
+          } catch (e) {
+            requestInfo.responseBody = "[无法克隆响应体]";
+            updateRequestInList(requestInfo);
+            return response;
+          }
           clonedResponse
             .text()
             .then((text) => {
@@ -275,12 +284,18 @@
           return response;
         })
         .catch((error) => {
+          // 这里只会收到原始 fetch 失败（或上游 .then 的意外异常）。
+          // 若记录已经上屏，必须原地更新，不能只调用 addRequestToList（会被 _listed 直接忽略）。
           requestInfo.status = "ERROR";
           // 提供更详细的错误信息
           const errorMessage = error?.message || "[未知Fetch错误]";
           requestInfo.responseBody = `[Fetch错误] ${errorMessage}`;
           requestInfo.duration = performance.now() - startTime;
-          addRequestToList(requestInfo);
+          if (requestInfo._listed) {
+            updateRequestInList(requestInfo);
+          } else {
+            addRequestToList(requestInfo);
+          }
           // 同时将错误信息添加到控制台
           addConsoleLog("error", `Fetch错误: ${errorMessage}`, requestInfo.url);
           throw error;
