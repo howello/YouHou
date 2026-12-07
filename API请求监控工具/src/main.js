@@ -53,6 +53,11 @@
       `API监控工具已加载 - 监控关键字: ${monitorKeywords.join(", ")}`
     );
 
+    // 页面卸载（含 401/403 跳登录页、刷新）前把内存历史立即落盘，
+    // 避免只依赖 debounce 导致刚记录的请求随页面丢失。
+    window.addEventListener("pagehide", flushRequestHistoryNow);
+    window.addEventListener("beforeunload", flushRequestHistoryNow);
+
     // 恢复保存的监控状态
     restoreMonitoringState();
     // 加载解密配置（解析并缓存私钥）

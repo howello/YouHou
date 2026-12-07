@@ -5959,6 +5959,78 @@
     return { truncated: false, value: raw };
   }
 
+  // ---- XHR 采集辅助：每份 capture 独立绑定，避免实例复用时串到别的请求 ----
+
+  // 读取响应头（line 可能没有空格，如 "x-a:1"）
+  function readXhrResponseHeaders(xhr) {
+    const headers = {};
+    let raw = "";
+    try {
+      raw = xhr.getAllResponseHeaders() || "";
+    } catch (e) {
+      raw = "";
+    }
+    raw.split(/\r?\n/).forEach(function (line) {
+      if (!line.trim()) return;
+      const idx = line.indexOf(":");
+      if (idx === -1) return;
+      const key = line.slice(0, idx).trim();
+      if (key) headers[key] = line.slice(idx + 1).trim();
+    });
+    return headers;
+  }
+
+  // 结算一份 XHR 采集并入库；_finished 保证只结算一次
+  // （_listed 由 addRequestToList 管理，表示「是否已进入历史列表」）
+  function finishXhrCapture(xhr, capture, status, body) {
+    if (!capture || capture._finished) return;
+    capture._finished = true;
+    capture.status = status;
+    capture.duration = performance.now() - capture._startTime;
+    if (body !== undefined) {
+      capture.responseBody = body;
+    } else {
+      let raw = "";
+      try {
+        raw = xhr.responseType === "json"
+          ? JSON.stringify(xhr.response)
+          : xhr.responseText || "";
+      } catch (e) {
+        raw = "";
+      }
+      capture.responseBody = parseResponseText(raw || "").value;
+    }
+    // 响应头阶段可能已入列（readyState 2），此时只更新内容，避免重复入库
+    if (capture._listed) {
+      updateRequestInList(capture);
+    } else {
+      addRequestToList(capture);
+    }
+  }
+
+  // 解绑实例上的采集监听器并返回被解绑的 capture（可能为 null）
+  function detachXhrCapture(xhr) {
+    const state = xhr._apiMonXhr;
+    if (!state) return null;
+    Object.keys(state.listeners).forEach(function (type) {
+      try {
+        xhr.removeEventListener(type, state.listeners[type]);
+      } catch (e) {
+        /* 忽略解绑失败 */
+      }
+    });
+    xhr._apiMonXhr = null;
+    if (xhr._requestInfo === state.capture) xhr._requestInfo = null;
+    return state.capture;
+  }
+
+  // open() 会中止该实例上进行中的请求：被解绑且尚未结算的旧 capture
+  // 按中止入库，避免记录丢失；已结算（含正常完成）的不再重复入库。
+  function settleAbortedXhrCapture(xhr, capture) {
+    if (!capture || !capture._sent || capture._finished) return;
+    finishXhrCapture(xhr, capture, "ABORT", "[XHR中止]");
+  }
+
   // 检查URL是否包含任一监控关键字
   function shouldMonitorUrl(url) {
     const target = normalizeRequestUrl(url);
@@ -6033,6 +6105,10 @@
           // 获取响应头
           requestInfo.responseHeaders = headersToPlainObject(response.headers);
 
+          // 先上屏：拿到响应头就入库（非 2xx、流式响应、响应体迟迟读不完时也不会缺记录）
+          requestInfo.responseBody = null;
+          addRequestToList(requestInfo);
+
           // 克隆响应以便读取 body（先 text 再 JSON.parse，兼容非 JSON）
           const clonedResponse = response.clone();
           clonedResponse
@@ -6040,11 +6116,11 @@
             .then((text) => {
               const parsed = parseResponseText(text);
               requestInfo.responseBody = parsed.value;
-              addRequestToList(requestInfo);
+              updateRequestInList(requestInfo);
             })
             .catch(() => {
               requestInfo.responseBody = "[无法解析响应体]";
-              addRequestToList(requestInfo);
+              updateRequestInList(requestInfo);
             });
 
           return response;
@@ -6063,97 +6139,94 @@
     };
 
     // 拦截XMLHttpRequest请求
+    // 关键：每次 open 都生成独立的 capture，监听器直接绑定该 capture。
+    // 业务复用同一个 XHR 实例（先发 A、再发 B）时，若监听器读取实例上的
+    // this._requestInfo，会把 B 的请求体/响应体写进 A 的记录，造成错配。
     XMLHttpRequest.prototype.open = function (method, url) {
-      if (isMonitoring && shouldMonitorUrl(url)) {
-        this._requestInfo = {
-          id: Date.now() + Math.random().toString(36).substr(2, 9),
-          url: normalizeRequestUrl(url),
-          method: method,
-          timestamp: new Date().toLocaleString(),
-          headers: {},
-          requestBody: null,
-          responseBody: null,
-          status: null,
-          responseHeaders: null,
-          duration: null,
-          _startTime: performance.now(),
-        };
+      const xhr = this;
 
-        // 拦截 setRequestHeader（每个实例只包裹一次，避免重复 open 时嵌套）
-        if (!this._wrappedSetRequestHeader) {
-          this._wrappedSetRequestHeader = true;
-          const originalSetRequestHeader = this.setRequestHeader;
-          this.setRequestHeader = function (header, value) {
-            if (this._requestInfo) this._requestInfo.headers[header] = value;
-            return originalSetRequestHeader.call(this, header, value);
-          };
-        }
+      // open() 会终止该实例上进行中的请求：先解绑旧监听器，再调用原方法。
+      // 旧 capture 此时仍是完整独立的对象，不会读到新请求的字段。
+      const previous = detachXhrCapture(xhr);
+      const result = originalXHROpen.apply(this, arguments);
+      settleAbortedXhrCapture(xhr, previous);
 
-        // 旁路采集：addEventListener 不覆盖业务 onload/onerror；_listed 防重入
-        const xhr = this;
-        const finish = (status, body) => {
-          if (!xhr._requestInfo || xhr._requestInfo._listed) return;
-          xhr._requestInfo._listed = true;
-          xhr._requestInfo.status = status;
-          xhr._requestInfo.duration =
-            performance.now() - xhr._requestInfo._startTime;
-          if (body !== undefined) {
-            xhr._requestInfo.responseBody = body;
-          } else {
-            let raw = "";
-            try {
-              raw = xhr.responseType === "json" ? JSON.stringify(xhr.response) : xhr.responseText || "";
-            } catch (e) {
-              raw = "";
-            }
-            xhr._requestInfo.responseBody = parseResponseText(raw || "").value;
-          }
-          addRequestToList(xhr._requestInfo);
-        };
-
-        xhr.addEventListener("load", function () {
-          const headers = {};
-          const headerLines = (this.getAllResponseHeaders() || "").split(
-            "\r\n"
-          );
-          for (let line of headerLines) {
-            if (line.trim()) {
-              const idx = line.indexOf(": ");
-              if (idx > -1) {
-                headers[line.slice(0, idx)] = line.slice(idx + 2);
-              } else {
-                const [key, value] = line.split(": ");
-                headers[key] = value;
-              }
-            }
-          }
-          if (this._requestInfo) {
-            this._requestInfo.responseHeaders = headers;
-          }
-          finish(this.status);
-        });
-        xhr.addEventListener("error", function () {
-          finish("ERROR", "[XHR错误] [XHR网络错误]");
-          addConsoleLog(
-            "error",
-            "XHR错误: [XHR网络错误]",
-            xhr._requestInfo && xhr._requestInfo.url
-          );
-        });
-        xhr.addEventListener("timeout", function () {
-          finish("TIMEOUT", "[XHR超时]");
-        });
-        xhr.addEventListener("abort", function () {
-          finish("ABORT", "[XHR中止]");
-        });
+      if (!isMonitoring || !shouldMonitorUrl(url)) {
+        return result;
       }
 
-      return originalXHROpen.apply(this, arguments);
+      const capture = {
+        id: Date.now() + Math.random().toString(36).substr(2, 9),
+        url: normalizeRequestUrl(url),
+        method: method,
+        timestamp: new Date().toLocaleString(),
+        headers: {},
+        requestBody: null,
+        responseBody: null,
+        status: null,
+        responseHeaders: null,
+        duration: null,
+        _startTime: performance.now(),
+        _sent: false,
+        _listed: false,
+      };
+
+      // 拦截 setRequestHeader（每个实例只包裹一次，避免重复 open 时嵌套）
+      if (!xhr._wrappedSetRequestHeader) {
+        xhr._wrappedSetRequestHeader = true;
+        const originalSetRequestHeader = xhr.setRequestHeader;
+        xhr.setRequestHeader = function (header, value) {
+          if (this._requestInfo) this._requestInfo.headers[header] = value;
+          return originalSetRequestHeader.call(this, header, value);
+        };
+      }
+
+      // 旁路采集：addEventListener 不覆盖业务 onload/onerror
+      const listeners = {
+        // 响应头到达即上屏：错误响应体很慢或页面随即跳转时，
+        // 只等 load 会整条丢失（403/429/503 常见）
+        readystatechange: function () {
+          if (!capture._sent || capture._listed || xhr.readyState !== 2) return;
+          capture.status = xhr.status;
+          capture.duration = performance.now() - capture._startTime;
+          capture.responseHeaders = readXhrResponseHeaders(xhr);
+          capture.responseBody = null;
+          addRequestToList(capture);
+        },
+        load: function () {
+          if (!capture._sent) return;
+          capture.responseHeaders = readXhrResponseHeaders(xhr);
+          finishXhrCapture(xhr, capture, xhr.status);
+        },
+        error: function () {
+          if (!capture._sent) return;
+          finishXhrCapture(xhr, capture, "ERROR", "[XHR错误] [XHR网络错误]");
+          addConsoleLog("error", "XHR错误: [XHR网络错误]", capture.url);
+        },
+        timeout: function () {
+          if (!capture._sent) return;
+          finishXhrCapture(xhr, capture, "TIMEOUT", "[XHR超时]");
+        },
+        abort: function () {
+          if (!capture._sent) return;
+          finishXhrCapture(xhr, capture, "ABORT", "[XHR中止]");
+        },
+      };
+
+      Object.keys(listeners).forEach(function (type) {
+        xhr.addEventListener(type, listeners[type]);
+      });
+
+      xhr._apiMonXhr = { capture: capture, listeners: listeners };
+      xhr._requestInfo = capture;
+      return result;
     };
 
     XMLHttpRequest.prototype.send = function (body) {
-      if (isMonitoring && this._requestInfo) {
-        this._requestInfo.requestBody = normalizeRequestBody(body);
+      const state = this._apiMonXhr;
+      if (isMonitoring && state && state.capture) {
+        state.capture._sent = true;
+        state.capture.requestBody = normalizeRequestBody(body);
         // 采集阶段不做解密：打开详情时再按需解
       }
       return originalXHRSend.apply(this, arguments);
@@ -6208,6 +6281,11 @@
       // 解密明文随历史一起落盘：重新打开页面后无需会话密钥也能查看明文
       if (copy.requestBodyPlain != null) copy.requestBodyPlain = truncate(copy.requestBodyPlain);
       if (copy.responseBodyPlain != null) copy.responseBodyPlain = truncate(copy.responseBodyPlain);
+      // 去掉仅用于采集去重/中止结算的运行时字段，避免落盘后干扰恢复
+      delete copy._sent;
+      delete copy._finished;
+      delete copy._listed;
+      delete copy._startTime;
       // 已省略的条目在恢复后提示
       copy._persisted = true;
       return copy;
@@ -6241,9 +6319,30 @@
     }
   }
 
+  // 页面卸载时立即落盘：避免请求刚上屏就跳转（如 401/403 回登录页）时
+  // debounce 还没触发，记录只留在内存里随页面一起丢失。
+  function flushRequestHistoryNow() {
+    if (historyPersistTimer) {
+      clearTimeout(historyPersistTimer);
+      historyPersistTimer = null;
+    }
+    try {
+      GM_setValue(
+        "apiRequestHistory",
+        JSON.stringify(serializeHistoryForPersist(requestHistory))
+      );
+    } catch (e) {
+      console.error("保存请求历史失败:", e);
+    }
+  }
+
   // 添加请求到列表 - 只添加包含监控关键字的URL
+  // 同一请求只入库一次：fetch 先拿到响应头就上屏，响应体读完后走
+  // updateRequestInList 原地刷新，避免等到大响应体/永不结束的流才显示。
   function addRequestToList(requestInfo) {
+    if (!requestInfo || requestInfo._listed) return;
     if (shouldMonitorUrl(requestInfo.url)) {
+      requestInfo._listed = true;
       requestHistory.unshift(requestInfo);
 
       // 限制历史记录数量
@@ -6251,13 +6350,40 @@
         requestHistory = requestHistory.slice(0, MAX_HISTORY_SIZE);
       }
 
-      // debounce 落盘（内存仍为完整 requestInfo）
+      // 所有入库请求都 debounce 落盘（内存仍为完整 requestInfo）；
+      // 页面卸载时由 flushRequestHistoryNow 立即补写，避免跳转丢记录。
       schedulePersistRequestHistory();
 
       // 窗口打开时增量 prepend，避免全量重建
       if (monitorWindow && !monitorWindow.closed) {
         updateRequestList({ prependRequest: requestInfo });
       }
+    }
+  }
+
+  // 已入库请求的内容更新（如响应体稍后才读取完成）：原地替换列表项并落盘
+  function updateRequestInList(requestInfo) {
+    if (!requestInfo) return;
+    schedulePersistRequestHistory();
+
+    if (!monitorWindow || monitorWindow.closed) return;
+    const listContainer = monitorWindow.document.getElementById("api-request-list");
+    if (!listContainer) return;
+
+    const selector = '[data-request-id="' + String(requestInfo.id) + '"]';
+    let node = null;
+    try {
+      node = listContainer.querySelector(selector);
+    } catch (e) {
+      node = null;
+    }
+    if (!node || !node.parentNode) return;
+
+    node.parentNode.replaceChild(buildRequestListItem(requestInfo), node);
+
+    // 详情抽屉正打开着这条请求时，刷新内容（保留滚动位置）
+    if (currentlyOpenRequestId === requestInfo.id) {
+      showRequestDetails(requestInfo, { force: true });
     }
   }
 
@@ -8132,6 +8258,11 @@
     console.log(
       `API监控工具已加载 - 监控关键字: ${monitorKeywords.join(", ")}`
     );
+
+    // 页面卸载（含 401/403 跳登录页、刷新）前把内存历史立即落盘，
+    // 避免只依赖 debounce 导致刚记录的请求随页面丢失。
+    window.addEventListener("pagehide", flushRequestHistoryNow);
+    window.addEventListener("beforeunload", flushRequestHistoryNow);
 
     // 恢复保存的监控状态
     restoreMonitoringState();

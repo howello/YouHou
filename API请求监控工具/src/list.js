@@ -29,6 +29,11 @@
       // 解密明文随历史一起落盘：重新打开页面后无需会话密钥也能查看明文
       if (copy.requestBodyPlain != null) copy.requestBodyPlain = truncate(copy.requestBodyPlain);
       if (copy.responseBodyPlain != null) copy.responseBodyPlain = truncate(copy.responseBodyPlain);
+      // 去掉仅用于采集去重/中止结算的运行时字段，避免落盘后干扰恢复
+      delete copy._sent;
+      delete copy._finished;
+      delete copy._listed;
+      delete copy._startTime;
       // 已省略的条目在恢复后提示
       copy._persisted = true;
       return copy;
@@ -62,9 +67,30 @@
     }
   }
 
+  // 页面卸载时立即落盘：避免请求刚上屏就跳转（如 401/403 回登录页）时
+  // debounce 还没触发，记录只留在内存里随页面一起丢失。
+  function flushRequestHistoryNow() {
+    if (historyPersistTimer) {
+      clearTimeout(historyPersistTimer);
+      historyPersistTimer = null;
+    }
+    try {
+      GM_setValue(
+        "apiRequestHistory",
+        JSON.stringify(serializeHistoryForPersist(requestHistory))
+      );
+    } catch (e) {
+      console.error("保存请求历史失败:", e);
+    }
+  }
+
   // 添加请求到列表 - 只添加包含监控关键字的URL
+  // 同一请求只入库一次：fetch 先拿到响应头就上屏，响应体读完后走
+  // updateRequestInList 原地刷新，避免等到大响应体/永不结束的流才显示。
   function addRequestToList(requestInfo) {
+    if (!requestInfo || requestInfo._listed) return;
     if (shouldMonitorUrl(requestInfo.url)) {
+      requestInfo._listed = true;
       requestHistory.unshift(requestInfo);
 
       // 限制历史记录数量
@@ -72,13 +98,40 @@
         requestHistory = requestHistory.slice(0, MAX_HISTORY_SIZE);
       }
 
-      // debounce 落盘（内存仍为完整 requestInfo）
+      // 所有入库请求都 debounce 落盘（内存仍为完整 requestInfo）；
+      // 页面卸载时由 flushRequestHistoryNow 立即补写，避免跳转丢记录。
       schedulePersistRequestHistory();
 
       // 窗口打开时增量 prepend，避免全量重建
       if (monitorWindow && !monitorWindow.closed) {
         updateRequestList({ prependRequest: requestInfo });
       }
+    }
+  }
+
+  // 已入库请求的内容更新（如响应体稍后才读取完成）：原地替换列表项并落盘
+  function updateRequestInList(requestInfo) {
+    if (!requestInfo) return;
+    schedulePersistRequestHistory();
+
+    if (!monitorWindow || monitorWindow.closed) return;
+    const listContainer = monitorWindow.document.getElementById("api-request-list");
+    if (!listContainer) return;
+
+    const selector = '[data-request-id="' + String(requestInfo.id) + '"]';
+    let node = null;
+    try {
+      node = listContainer.querySelector(selector);
+    } catch (e) {
+      node = null;
+    }
+    if (!node || !node.parentNode) return;
+
+    node.parentNode.replaceChild(buildRequestListItem(requestInfo), node);
+
+    // 详情抽屉正打开着这条请求时，刷新内容（保留滚动位置）
+    if (currentlyOpenRequestId === requestInfo.id) {
+      showRequestDetails(requestInfo, { force: true });
     }
   }
 
