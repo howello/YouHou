@@ -578,7 +578,7 @@
       "tokenAesKey（令牌）",
       "cwTokenAesKey",
       "16 位，如 ggfw.jiaMiBiz.tokenAesKey",
-      "用于 ACCESSTOKEN / REFRESHTOKEN"
+      "用于 ACCESSTOKEN / REFRESHTOKEN，以及 Cookie 的 service-mall-*token"
     );
     // 把 cw 的输入挪进分组
     ["cwParamsAesKey", "cwTokenAesKey"].forEach((k) => {
@@ -614,7 +614,9 @@
     desensitizeTip.innerHTML =
       "<span>🧩</span><span>" +
       "字段名匹配：<code>accessToken / refreshToken / empId / empNo</code> 走 cw；" +
-      "<code>certNo / psnNo</code> 走 pw。密钥只保存在本机。" +
+      "<code>certNo / psnNo</code> 走 pw。" +
+      "带分隔符前缀的名称（如 Cookie <code>service-mall-accesstoken</code>）按后缀命中。" +
+      "密钥只保存在本机。" +
       "</span>";
     fieldSection.appendChild(desensitizeTip);
 

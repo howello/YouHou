@@ -251,6 +251,9 @@
    | tokenAesKey | `ggfw.jiaMiBiz.tokenAesKey` | 同上，专用于 accessToken / refreshToken |
 
    - 命中字段（`ggfw.jiaMiBiz.needToEncrypt`）：`ACCESSTOKEN`、`REFRESHTOKEN`、`EMPID`、`EMPNO`
+   - **Cookie 中的令牌**：`service-mall-accesstoken` / `service-mall-refreshtoken`
+     经后缀匹配命中同一组 `tokenAesKey`，Cookie 面板同样可直接解密
+     （匹配要求前缀以 `-` `_` `.` 结尾，`fetchaccesstoken` 这类粘连词不会误判）
 
    **个人端 pw**（`GCMAESUtils.encrypt_HutoolAndAes`）
 
@@ -268,7 +271,8 @@
    - 点击 → 值就地替换为明文（绿色），按钮变 **「还原」**
    - 点击「还原」→ 恢复原密文，按钮变回「解密」
    - **LocalStorage / SessionStorage / Cookie** 面板同样支持：
-     * 顶层键名本身是敏感字段（如 `localStorage.accessToken`）→ 行内显示解密按钮
+     * 顶层键名本身是敏感字段（如 `localStorage.accessToken`、Cookie `service-mall-accesstoken`）
+       → 行内显示解密按钮
      * 对象值（如 `InsuEmpInfo`）展开后，内部字段逐个显示解密按钮
    - 原文视图（未美化）无法逐字段插入按钮，会提示「检测到 N 个敏感字段，点上方美化」
 
@@ -312,6 +316,10 @@
 ### 4. 更新日志
 
 #### v2.14.3 (最新版)
+- **Cookie 中的 service-mall 令牌支持解密**：
+  * `service-mall-accesstoken` / `service-mall-refreshtoken` 现在能匹配到 cw 的 `tokenAesKey`
+  * 字段匹配支持「分隔符前缀 + 后缀」形式（`-` `_` `.` 结尾），`fetchaccesstoken` 这类粘连词不会误判
+  * Cookie 面板的行内「解密 / 还原」按钮直接生效
 - **修复 fetch 成功响应被误标为 ERROR**：
   * `response.clone()` 失败时旧实现会冒泡到外层 `catch`，把已上屏的 2xx 记录改成 ERROR；
     且 `_listed` 去重后界面完全不更新，列表显示 200、落盘却是 ERROR

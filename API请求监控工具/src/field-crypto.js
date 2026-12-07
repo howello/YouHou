@@ -11,16 +11,31 @@
   //   输出 Hex；证书号用 certNo 那组，人员编号用 psnNo 那组
 
   // 字段名 → 使用哪组密钥（大小写不敏感）
+  // suffixes：允许「前缀命名的字段名」，如 Cookie `service-mall-accesstoken`
+  //           只对足够特异的名称开放后缀匹配，避免任意 xxxToken 被误判。
   const FIELD_KEY_RULES = [
     // cw 风格字段（Base64/ECB）
-    { names: ["accesstoken"], env: "cwToken", mode: "ecb-base64", label: "ACCESS TOKEN" },
-    { names: ["refreshtoken"], env: "cwToken", mode: "ecb-base64", label: "REFRESH TOKEN" },
-    { names: ["empid"], env: "cwParams", mode: "ecb-base64", label: "EMPID" },
-    { names: ["empno"], env: "cwParams", mode: "ecb-base64", label: "EMPNO" },
+    {
+      names: ["accesstoken", "service-mall-accesstoken"],
+      suffixes: ["accesstoken"],
+      env: "cwToken",
+      mode: "ecb-base64",
+      label: "ACCESS TOKEN",
+    },
+    {
+      names: ["refreshtoken", "service-mall-refreshtoken"],
+      suffixes: ["refreshtoken"],
+      env: "cwToken",
+      mode: "ecb-base64",
+      label: "REFRESH TOKEN",
+    },
+    { names: ["empid"], suffixes: ["empid"], env: "cwParams", mode: "ecb-base64", label: "EMPID" },
+    { names: ["empno"], suffixes: ["empno"], env: "cwParams", mode: "ecb-base64", label: "EMPNO" },
     // pw 风格字段（Hex/CBC）
-    { names: ["certno", "cert_no", "certnumber"], env: "pwCertNo", mode: "cbc-hex", label: "证件号码" },
-    { names: ["psnno", "psn_no", "psnnumber"], env: "pwPsnNo", mode: "cbc-hex", label: "人员编号" },
+    { names: ["certno", "cert_no", "certnumber"], suffixes: ["certno"], env: "pwCertNo", mode: "cbc-hex", label: "证件号码" },
+    { names: ["psnno", "psn_no", "psnnumber"], suffixes: ["psnno"], env: "pwPsnNo", mode: "cbc-hex", label: "人员编号" },
     // pw 的 AES.token：字段名就叫 token（且必须是 Hex 形态才可解，见 isFieldDecryptable）
+    // 不做后缀匹配，避免把 xxxToken 之类的其它令牌误当成 pw token。
     { names: ["token"], env: "pwToken", mode: "cbc-hex", label: "token" },
   ];
 
@@ -74,12 +89,27 @@
   }
 
   // 字段名匹配规则（返回 null 表示不处理）
+  // 1) 先精确匹配（含下划线/驼峰小写形式）
+  // 2) 再按 suffixes 后缀匹配，支持 `service-mall-accesstoken` 这类带前缀的 Cookie 名
   function matchFieldRule(fieldName) {
     if (typeof fieldName !== "string" || !fieldName) return null;
     const lower = fieldName.toLowerCase();
     for (let i = 0; i < FIELD_KEY_RULES.length; i++) {
+      if (FIELD_KEY_RULES[i].names.indexOf(lower) !== -1) return FIELD_KEY_RULES[i];
+    }
+    for (let i = 0; i < FIELD_KEY_RULES.length; i++) {
       const rule = FIELD_KEY_RULES[i];
-      if (rule.names.indexOf(lower) !== -1) return rule;
+      const suffixes = rule.suffixes;
+      if (!suffixes) continue;
+      for (let j = 0; j < suffixes.length; j++) {
+        const suffix = suffixes[j];
+        // 必须长于后缀（前面得有前缀，如 service-mall-），避免退化成精确匹配
+        if (lower.length > suffix.length && lower.slice(-suffix.length) === suffix) {
+          // 前缀必须以 - _ . 结尾，避免 xxxaccesstoken 这类粘连词被误判
+          const sep = lower.charAt(lower.length - suffix.length - 1);
+          if (sep === "-" || sep === "_" || sep === ".") return rule;
+        }
+      }
     }
     return null;
   }
