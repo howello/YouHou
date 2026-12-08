@@ -160,7 +160,7 @@
   }
 
   // 存储面板：单条键值卡片（可折叠 + 复制 + 搜索高亮）
-  function buildStorageRow(doc, key, value) {
+  function buildStorageRow(doc, key, value, contextUrl) {
     const row = doc.createElement("div");
     row.className = "kv-row";
 
@@ -205,13 +205,13 @@
     bodyEl.className = "kv-body";
     if (value && typeof value === "object") {
       try {
-        bodyEl.appendChild(createJsonTree(doc, value));
+        bodyEl.appendChild(createJsonTree(doc, value, { contextUrl: contextUrl }));
       } catch (e) {
         const pre = doc.createElement("pre");
         pre.textContent = rawText;
         bodyEl.appendChild(pre);
       }
-    } else if (typeof value === "string" && isFieldDecryptable(key, value)) {
+    } else if (typeof value === "string" && isFieldDecryptable(key, value, contextUrl)) {
       // 存储项本身就是敏感字段（如 localStorage.accessToken = 密文）
       const row2 = doc.createElement("div");
       row2.className = "kv-field-wrap";
@@ -229,7 +229,7 @@
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
         if (!decrypted) {
-          const r = decryptFieldValue(key, value);
+          const r = decryptFieldValue(key, value, contextUrl);
           if (!r.ok) {
             btn.textContent = "解密失败";
             btn.className = "jt-field-btn is-error";
@@ -340,10 +340,12 @@
       contentElement.appendChild(note);
     }
 
+    // 存储面板按「当前打开页面」的地址判断用个人还是单位密钥
+    const storageContextUrl = currentFieldContextUrl();
     const list = doc.createElement("div");
     list.className = "kv-list";
     entries.forEach(([key, value]) => {
-      list.appendChild(buildStorageRow(doc, key, value));
+      list.appendChild(buildStorageRow(doc, key, value, storageContextUrl));
     });
     contentElement.appendChild(list);
 

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         API请求监控工具
 // @namespace    http://howe.com
-// @version      2.14.4
+// @version      2.15.0
 // @author       howe
 // @description  监控网页API请求并在新窗口中显示详细信息
 // @include      *://24.*
@@ -1706,12 +1706,15 @@
   // 字段名 → 使用哪组密钥（大小写不敏感）
   // suffixes：允许「前缀命名的字段名」，如 Cookie `service-mall-accesstoken`
   //           只对足够特异的名称开放后缀匹配，避免任意 xxxToken 被误判。
+  // kind：字段语义，用于在「个人 / 单位」两套密钥之间找对应项
+  //       token → token 密钥；empNo / psnNo → 人员编号密钥；certNo → 证件号密钥
   const FIELD_KEY_RULES = [
     // cw 风格字段（Base64/ECB）
     {
       names: ["accesstoken", "service-mall-accesstoken"],
       suffixes: ["accesstoken"],
       env: "cwToken",
+      kind: "token",
       mode: "ecb-base64",
       label: "ACCESS TOKEN",
     },
@@ -1719,18 +1722,91 @@
       names: ["refreshtoken", "service-mall-refreshtoken"],
       suffixes: ["refreshtoken"],
       env: "cwToken",
+      kind: "token",
       mode: "ecb-base64",
       label: "REFRESH TOKEN",
     },
-    { names: ["empid"], suffixes: ["empid"], env: "cwParams", mode: "ecb-base64", label: "EMPID" },
-    { names: ["empno"], suffixes: ["empno"], env: "cwParams", mode: "ecb-base64", label: "EMPNO" },
+    { names: ["empid"], suffixes: ["empid"], env: "cwParams", kind: "empNo", mode: "ecb-base64", label: "EMPID" },
+    { names: ["empno"], suffixes: ["empno"], env: "cwParams", kind: "empNo", mode: "ecb-base64", label: "EMPNO" },
     // pw 风格字段（Hex/CBC）
-    { names: ["certno", "cert_no", "certnumber"], suffixes: ["certno"], env: "pwCertNo", mode: "cbc-hex", label: "证件号码" },
-    { names: ["psnno", "psn_no", "psnnumber"], suffixes: ["psnno"], env: "pwPsnNo", mode: "cbc-hex", label: "人员编号" },
+    { names: ["certno", "cert_no", "certnumber"], suffixes: ["certno"], env: "pwCertNo", kind: "certNo", mode: "cbc-hex", label: "证件号码" },
+    { names: ["psnno", "psn_no", "psnnumber"], suffixes: ["psnno"], env: "pwPsnNo", kind: "psnNo", mode: "cbc-hex", label: "人员编号" },
     // pw 的 AES.token：字段名就叫 token（且必须是 Hex 形态才可解，见 isFieldDecryptable）
     // 不做后缀匹配，避免把 xxxToken 之类的其它令牌误当成 pw token。
-    { names: ["token"], env: "pwToken", mode: "cbc-hex", label: "token" },
+    { names: ["token"], env: "pwToken", kind: "token", mode: "cbc-hex", label: "token" },
   ];
+
+  // 每组密钥属于哪一端、输出什么形态
+  const FIELD_ENV_META = {
+    cwToken: { family: "unit", mode: "ecb-base64" },
+    cwParams: { family: "unit", mode: "ecb-base64" },
+    pwToken: { family: "personal", mode: "cbc-hex" },
+    pwPsnNo: { family: "personal", mode: "cbc-hex" },
+    pwCertNo: { family: "personal", mode: "cbc-hex" },
+  };
+
+  // 字段语义 → 两端的对应密钥组
+  // 个人端没有单独的 empNo 密钥，人员编号类统一走 AES.psnNo
+  const FIELD_KIND_ENVS = {
+    token: { unit: "cwToken", personal: "pwToken" },
+    empNo: { unit: "cwParams", personal: "pwPsnNo" },
+    psnNo: { unit: "cwParams", personal: "pwPsnNo" },
+    certNo: { unit: "cwParams", personal: "pwCertNo" },
+  };
+
+  /**
+   * 从 URL 判断字段级加解密该用哪一端：
+   *   请求 URL 含 hsa-pss-pw → personal；含 has-pss-cw → unit
+   *   页面地址含 hallPersonal → personal；含 hallUnit → unit
+   *   都没有 → null（两套都试，按字段名默认顺序）
+   */
+  function detectFieldContext(url) {
+    const text = String(url || "").toLowerCase();
+    if (!text) return null;
+    if (text.indexOf("hsa-pss-pw") !== -1) return "personal";
+    if (text.indexOf("has-pss-cw") !== -1) return "unit";
+    if (text.indexOf("hallpersonal") !== -1) return "personal";
+    if (text.indexOf("hallunit") !== -1) return "unit";
+    return null;
+  }
+
+  // 默认上下文：当前打开页面（SessionStorage / Cookie / LocalStorage 用）
+  function currentFieldContextUrl() {
+    try {
+      return (typeof window !== "undefined" && window.location && window.location.href) || "";
+    } catch (e) {
+      return "";
+    }
+  }
+
+  // 密文形态：Hex（CBC）与 Base64（ECB）都可能命中，返回二者集合
+  function detectCipherShapes(value) {
+    const text = String(value == null ? "" : value).trim();
+    const shapes = [];
+    if (!text) return shapes;
+    // 个人端 CBC：十六进制、整分组（16 字节 = 32 个 hex 字符）
+    if (text.length >= 32 && text.length % 32 === 0 && /^[0-9a-fA-F]+$/.test(text)) {
+      shapes.push("cbc-hex");
+    }
+    // 单位端 ECB：标准 Base64
+    if (text.length >= 8 && text.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(text)) {
+      shapes.push("ecb-base64");
+    }
+    return shapes;
+  }
+
+  // 解密结果合理性校验：错误密钥约有 0.6% 概率恰好通过 PKCS7 校验，
+  // 必须再过滤掉乱码，避免「解密成功」显示一串不可读字符。
+  function looksLikePlainText(text) {
+    if (typeof text !== "string" || !text) return false;
+    if (text.indexOf("�") !== -1) return false;
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      if (code < 0x20 && code !== 9 && code !== 10 && code !== 13) return false;
+      if (code === 0x7f) return false;
+    }
+    return true;
+  }
 
   // 从配置里取出某组密钥
   function getFieldKeySet(envKey) {
@@ -1781,6 +1857,41 @@
     return null;
   }
 
+  /**
+   * 按 URL 上下文为某个字段排出候选密钥（去重、按优先级）。
+   * context 为 personal / unit / null：
+   *   - 指定了上下文：同端同语义密钥优先，另一端的同语义密钥兜底
+   *   - 没有上下文：字段名默认那一端优先，另一端兜底
+   * 同时按密文形态过滤：Hex 形态不试 ECB 密钥，Base64 形态不试 CBC 密钥。
+   */
+  function getFieldKeyCandidates(fieldName, value, contextUrl) {
+    const rule = matchFieldRule(fieldName);
+    if (!rule) return [];
+    const ctx = detectFieldContext(contextUrl);
+    const shapes = detectCipherShapes(value);
+    const kindEnvs = FIELD_KIND_ENVS[rule.kind] || { unit: rule.env, personal: rule.env };
+    const defaultFamily = FIELD_ENV_META[rule.env] ? FIELD_ENV_META[rule.env].family : "unit";
+
+    const order = [];
+    if (ctx === "personal") order.push(kindEnvs.personal, kindEnvs.unit);
+    else if (ctx === "unit") order.push(kindEnvs.unit, kindEnvs.personal);
+    else if (defaultFamily === "personal") order.push(kindEnvs.personal, kindEnvs.unit);
+    else order.push(kindEnvs.unit, kindEnvs.personal);
+
+    const seen = {};
+    const out = [];
+    order.forEach((envKey) => {
+      if (!envKey || seen[envKey]) return;
+      seen[envKey] = true;
+      const meta = FIELD_ENV_META[envKey];
+      // 形态不匹配的直接跳过，避免无意义的解密尝试
+      if (shapes.length && meta && shapes.indexOf(meta.mode) === -1) return;
+      const keys = getFieldKeySet(envKey);
+      if (keys) out.push(keys);
+    });
+    return out;
+  }
+
   // 字段名匹配规则（返回 null 表示不处理）
   // 1) 先精确匹配（含下划线/驼峰小写形式）
   // 2) 再按 suffixes 后缀匹配，支持 `service-mall-accesstoken` 这类带前缀的 Cookie 名
@@ -1811,54 +1922,69 @@
   // 除字段名外还按密文形态过滤，避免给普通明文误加按钮：
   //   cbc-hex    → 必须是偶数长度纯十六进制（且长度 ≥ 32，即至少 2 个分组）
   //   ecb-base64 → 必须是 4 的倍数的标准 Base64
-  function isFieldDecryptable(fieldName, value) {
+  // contextUrl：请求 URL（详情页）或页面地址（存储面板），用于决定候选密钥
+  function isFieldDecryptable(fieldName, value, contextUrl) {
     if (typeof value !== "string" || value.length < 8) return false;
     const rule = matchFieldRule(fieldName);
     if (!rule) return false;
-    if (!getFieldKeySet(rule.env)) return false;
-    const text = value.trim();
-    if (rule.mode === "cbc-hex") {
-      return text.length >= 32 && text.length % 32 === 0 && /^[0-9a-fA-F]+$/.test(text);
-    }
-    return text.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(text);
+    const candidates = getFieldKeyCandidates(fieldName, value, contextUrl);
+    return candidates.length > 0;
   }
 
-  // 解密单个字段；返回 { ok, plain, error, label }
-  function decryptFieldValue(fieldName, value) {
+  // 解密单个字段；返回 { ok, plain, error, label, family }
+  // 先按 URL 上下文确定优先级，再依次尝试候选密钥；
+  // 每次成功解密后校验明文是否可读，避免错误密钥偶发通过 PKCS7 校验。
+  function decryptFieldValue(fieldName, value, contextUrl) {
     const rule = matchFieldRule(fieldName);
     if (!rule) return { ok: false, error: "不是已知的敏感字段" };
-    const keys = getFieldKeySet(rule.env);
-    if (!keys) {
-      return {
-        ok: false,
-        error:
-          "未配置该字段的密钥（设置 → 敏感字段加密）",
-      };
-    }
     const text = String(value == null ? "" : value).trim();
     if (!text) return { ok: false, error: "字段值为空" };
-    try {
-      const plain =
-        keys.mode === "ecb-base64"
-          ? aesEcbDecryptBase64(text, keys.key)
-          : aesCbcDecryptHex(text, keys.key, keys.iv);
-      return { ok: true, plain: plain, label: keys.label, kind: keys.kind };
-    } catch (e) {
+
+    const candidates = getFieldKeyCandidates(fieldName, text, contextUrl);
+    if (!candidates.length) {
       return {
         ok: false,
-        error:
-          "解密失败：" +
-          (e && e.message ? e.message : String(e)) +
-          "（请确认密钥与站点环境一致）",
+        error: "未配置该字段的密钥（设置 → 敏感字段加密）",
       };
     }
+
+    let lastError = "";
+    for (let i = 0; i < candidates.length; i++) {
+      const keys = candidates[i];
+      try {
+        const plain =
+          keys.mode === "ecb-base64"
+            ? aesEcbDecryptBase64(text, keys.key)
+            : aesCbcDecryptHex(text, keys.key, keys.iv);
+        if (!looksLikePlainText(plain)) {
+          lastError = "解密结果不是可读文本（密钥不匹配）";
+          continue;
+        }
+        const meta = FIELD_ENV_META[keys.kind] || {};
+        return {
+          ok: true,
+          plain: plain,
+          label: keys.label,
+          kind: keys.kind,
+          family: meta.family || "",
+        };
+      } catch (e) {
+        lastError = e && e.message ? e.message : String(e);
+      }
+    }
+    return {
+      ok: false,
+      error: "解密失败：" + lastError + "（请确认密钥与站点环境一致）",
+    };
   }
 
   // 加密单个字段（还原用：明文 → 原密文格式）
-  function encryptFieldValue(fieldName, plainValue) {
+  // contextUrl 用于在两端密钥中挑出与当前报文一致的那一组
+  function encryptFieldValue(fieldName, plainValue, contextUrl) {
     const rule = matchFieldRule(fieldName);
     if (!rule) return { ok: false, error: "不是已知的敏感字段" };
-    const keys = getFieldKeySet(rule.env);
+    const candidates = getFieldKeyCandidates(fieldName, "", contextUrl);
+    const keys = candidates[0] || null;
     if (!keys) return { ok: false, error: "未配置该字段的密钥" };
     try {
       const cipher =
@@ -1875,21 +2001,21 @@
   // 由于无法区分明文与密文，这里改用 DOM 状态记录，不在此函数判断。
 
   // 递归统计 body 中可解密的敏感字段（用于详情页提示）
-  function countDecryptableFields(value, depth) {
+  function countDecryptableFields(value, depth, contextUrl) {
     depth = depth || 0;
     if (depth > 14 || value == null) return 0;
     if (typeof value !== "object") return 0;
     let n = 0;
     if (Array.isArray(value)) {
       for (let i = 0; i < value.length && i < 200; i++) {
-        n += countDecryptableFields(value[i], depth + 1);
+        n += countDecryptableFields(value[i], depth + 1, contextUrl);
       }
       return n;
     }
     Object.keys(value).forEach((key) => {
       const v = value[key];
-      if (isFieldDecryptable(key, v)) n++;
-      if (v && typeof v === "object") n += countDecryptableFields(v, depth + 1);
+      if (isFieldDecryptable(key, v, contextUrl)) n++;
+      if (v && typeof v === "object") n += countDecryptableFields(v, depth + 1, contextUrl);
     });
     return n;
   }
@@ -4331,7 +4457,7 @@
   }
 
   // 存储面板：单条键值卡片（可折叠 + 复制 + 搜索高亮）
-  function buildStorageRow(doc, key, value) {
+  function buildStorageRow(doc, key, value, contextUrl) {
     const row = doc.createElement("div");
     row.className = "kv-row";
 
@@ -4376,13 +4502,13 @@
     bodyEl.className = "kv-body";
     if (value && typeof value === "object") {
       try {
-        bodyEl.appendChild(createJsonTree(doc, value));
+        bodyEl.appendChild(createJsonTree(doc, value, { contextUrl: contextUrl }));
       } catch (e) {
         const pre = doc.createElement("pre");
         pre.textContent = rawText;
         bodyEl.appendChild(pre);
       }
-    } else if (typeof value === "string" && isFieldDecryptable(key, value)) {
+    } else if (typeof value === "string" && isFieldDecryptable(key, value, contextUrl)) {
       // 存储项本身就是敏感字段（如 localStorage.accessToken = 密文）
       const row2 = doc.createElement("div");
       row2.className = "kv-field-wrap";
@@ -4400,7 +4526,7 @@
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
         if (!decrypted) {
-          const r = decryptFieldValue(key, value);
+          const r = decryptFieldValue(key, value, contextUrl);
           if (!r.ok) {
             btn.textContent = "解密失败";
             btn.className = "jt-field-btn is-error";
@@ -4511,10 +4637,12 @@
       contentElement.appendChild(note);
     }
 
+    // 存储面板按「当前打开页面」的地址判断用个人还是单位密钥
+    const storageContextUrl = currentFieldContextUrl();
     const list = doc.createElement("div");
     list.className = "kv-list";
     entries.forEach(([key, value]) => {
-      list.appendChild(buildStorageRow(doc, key, value));
+      list.appendChild(buildStorageRow(doc, key, value, storageContextUrl));
     });
     contentElement.appendChild(list);
 
@@ -4925,7 +5053,7 @@
         }
         @keyframes apiSettingsFade { from { opacity: 0; } to { opacity: 1; } }
         .api-settings-panel {
-          width: min(520px, 94vw);
+          width: min(600px, 94vw);
           max-height: 88vh;
           display: flex;
           flex-direction: column;
@@ -4963,12 +5091,14 @@
         .api-settings-field:last-child { margin-bottom: 0; }
         .api-settings-field label {
           display: flex; align-items: center; gap: 6px;
-          font-size: 12px; font-weight: 600; color: #334155; margin-bottom: 5px;
+          font-size: 12px; font-weight: 600; color: #0f172a; margin-bottom: 5px;
         }
         .api-settings-field .badge {
           font-size: 10px; font-weight: 600; padding: 1px 6px;
           border-radius: 999px; background: #eef2f7; color: #64748b; letter-spacing: .3px;
         }
+        .api-settings-field .badge[data-state="ok"] { background: #ecfdf3; color: #15803d; }
+        .api-settings-field .badge[data-state="warn"] { background: #fef2f2; color: #b91c1c; }
         .api-settings-field input {
           width: 100%; box-sizing: border-box;
           padding: 9px 11px;
@@ -4994,10 +5124,31 @@
         }
         .api-settings-key-status[data-state="ok"] { color: #15803d; }
         .api-settings-key-status[data-state="error"] { color: #b91c1c; }
-        .api-settings-switch-row {
+        /* 自动解密：独立开关卡片，放在密钥区最上方 */
+        .api-settings-switch-card {
           display: flex; align-items: center; justify-content: space-between;
-          gap: 10px; padding: 8px 0 0;
+          gap: 12px; margin-bottom: 12px; padding: 12px 14px;
+          border: 1px solid #dbeafe; border-radius: 10px;
+          background: linear-gradient(180deg, #f0f7ff 0%, #f8fbff 100%);
         }
+        .api-settings-switch-card.is-on { border-color: #2196F3; background: #eaf4ff; }
+        .api-settings-switch-text { display: flex; flex-direction: column; gap: 2px; }
+        .api-settings-switch-title { font-size: 13.5px; font-weight: 600; color: #0f172a; }
+        .api-settings-switch-desc { font-size: 11.5px; color: #64748b; }
+        .api-settings-switch {
+          position: relative; width: 40px; height: 22px; flex-shrink: 0;
+          border-radius: 999px; border: none; cursor: pointer;
+          background: #cbd5e1; transition: background .18s;
+          padding: 0;
+        }
+        .api-settings-switch::after {
+          content: ""; position: absolute; top: 3px; left: 3px;
+          width: 16px; height: 16px; border-radius: 50%;
+          background: #fff; box-shadow: 0 1px 3px rgba(15,23,42,.3);
+          transition: transform .18s;
+        }
+        .api-settings-switch[aria-checked="true"] { background: #2196F3; }
+        .api-settings-switch[aria-checked="true"]::after { transform: translateX(18px); }
         .api-settings-switch-label { margin: 0 !important; font-weight: 500 !important; }
         .api-settings-env {
           display: flex; align-items: center; flex-wrap: wrap; gap: 7px;
@@ -5024,12 +5175,34 @@
         }
         .api-key-group-head {
           display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
-          margin-bottom: 8px; padding-bottom: 7px; border-bottom: 1px dashed #e8eef5;
+          margin-bottom: 10px; padding-bottom: 7px; border-bottom: 1px dashed #e8eef5;
         }
-        .api-key-group-title { font-size: 12.5px; font-weight: 600; color: #111827; }
+        .api-key-group-title { font-size: 13px; font-weight: 600; color: #111827; }
+        .api-key-group-head .detail-badge[data-state="warn"] {
+          background: #fef2f2; color: #b91c1c;
+        }
         .api-key-group-desc { font-size: 11px; color: #94a3b8; font-family: ui-monospace, Consolas, monospace; }
-        .api-key-group .api-settings-field { margin-bottom: 8px; }
-        .api-key-group .api-settings-field label { font-size: 11.5px; }
+        .api-key-group .api-settings-field { margin-bottom: 10px; }
+        .api-key-group .api-settings-field label { font-size: 12px; }
+        /* 敏感字段密钥：两列网格，密文遮罩与 RSA 密钥一致 */
+        .api-key-grid {
+          display: grid; grid-template-columns: 1fr 1fr; gap: 10px 12px;
+        }
+        .api-key-grid .api-settings-field { margin-bottom: 0; }
+        @media (max-width: 640px) { .api-key-grid { grid-template-columns: 1fr; } }
+        .api-field-input {
+          width: 100%; box-sizing: border-box; padding: 8px 10px;
+          border: 1px solid #d8e0ea; border-radius: 8px;
+          font-size: 12.5px; color: #0f172a; background: #fbfdff;
+          outline: none;
+          font-family: ui-monospace, Consolas, "SFMono-Regular", monospace;
+          transition: border-color .15s, box-shadow .15s, background .15s;
+        }
+        .api-field-input:focus {
+          border-color: #2196F3; background: #fff;
+          box-shadow: 0 0 0 3px rgba(33,150,243,.14);
+        }
+        .api-field-input.is-masked { letter-spacing: .5px; }
         .api-key-textarea {
           width: 100%; box-sizing: border-box;
           padding: 8px 10px; border: 1px solid #d8e0ea; border-radius: 8px;
@@ -5038,6 +5211,13 @@
           font-family: ui-monospace, Consolas, "SFMono-Regular", monospace;
           transition: border-color .15s, box-shadow .15s, background .15s;
         }
+        .api-key-textarea.is-masked,
+        .api-field-input.is-masked {
+          color: transparent !important;
+          text-shadow: 0 0 6px rgba(15, 23, 42, .65);
+          caret-color: transparent;
+        }
+        .api-field-input.is-masked::placeholder { color: transparent; }
         .api-key-pair {
           display: flex; align-items: center; gap: 7px;
           margin: 2px 0 6px; font-size: 11px; color: #7b8794;
@@ -5084,6 +5264,23 @@
           .api-settings-field input { background: #0f172a; border-color: #334155; color: #e2e8f0; }
           .api-settings-field input:focus { background: #0b1220; }
           .api-settings-tip { background: #172554; border-color: #1e3a8a; color: #93c5fd; }
+          .api-settings-switch-card { background: #16233a; border-color: #334155; }
+          .api-settings-switch-card.is-on { background: #1a2f4a; border-color: #2563eb; }
+          .api-settings-switch-title { color: #e2e8f0; }
+          .api-settings-switch-desc { color: #94a3b8; }
+          .api-settings-field .badge { background: #27364a; color: #94a3b8; }
+          .api-settings-field .badge[data-state="ok"] { background: #14351f; color: #4ade80; }
+          .api-settings-field .badge[data-state="warn"] { background: #3a1a1a; color: #f87171; }
+          .api-key-group { background: #16233a; border-color: #334155; }
+          .api-key-group-title { color: #e2e8f0; }
+          .api-key-group-head { border-bottom-color: #334155; }
+          .api-key-group-head .detail-badge[data-state="warn"] {
+            background: #3a1a1a; color: #f87171;
+          }
+          .api-key-textarea { background: #0f172a; border-color: #334155; color: #e2e8f0; }
+          .api-field-input { background: #0f172a; border-color: #334155; color: #e2e8f0; }
+          .api-field-input:focus { background: #0b1220; }
+          .api-key-pair { color: #94a3b8; }
           .api-settings-foot { background: #16233a; border-top-color: #334155; }
           .api-settings-btn.ghost { background: #27364a; border-color: #3b4a61; color: #cbd5e1; }
           .api-settings-btn.ghost:hover { background: #334155; }
@@ -5115,9 +5312,18 @@
     const headText = document.createElement("div");
     const title = document.createElement("h3");
     title.textContent = "API 监控设置";
+    // 副标题直接显示当前站点环境
+    const curEnv = currentCryptoEnv();
     const sub = document.createElement("div");
     sub.className = "sub";
-    sub.textContent = "配置监控关键字与生产/测试两套 RSA 密钥";
+    sub.innerHTML =
+      '<span class="env-dot ' +
+      (curEnv === "prod" ? "dot-prod" : "dot-test") +
+      '"></span>当前站点：' +
+      (curEnv === "prod" ? "生产环境" : "测试环境") +
+      "（" +
+      escapeText(window.location.hostname || "unknown") +
+      "）";
     headText.appendChild(title);
     headText.appendChild(sub);
     const closeBtn = document.createElement("button");
@@ -5140,26 +5346,15 @@
     kwTitle.className = "api-settings-section-title";
     kwTitle.textContent = "监控 URL 关键字";
     kwSection.appendChild(kwTitle);
-    const kwHint = document.createElement("div");
-    kwHint.className = "api-settings-hint";
-    kwHint.textContent = "多个关键字用英文逗号分隔；URL 包含任一关键字时才会被监控。";
-    kwSection.appendChild(kwHint);
 
     const kwField = document.createElement("div");
     kwField.className = "api-settings-field";
-    const kwLab = document.createElement("label");
-    kwLab.textContent = "关键字";
-    const kwBadge = document.createElement("span");
-    kwBadge.className = "badge";
-    kwBadge.textContent = "逗号分隔";
-    kwLab.appendChild(kwBadge);
     const keywordsInput = document.createElement("input");
     keywordsInput.type = "text";
-    keywordsInput.placeholder = "例如：has-pss-cw-local, hsa-pss-pw";
+    keywordsInput.placeholder = "多个关键字用英文逗号分隔，如 has-pss-cw-local, hsa-pss-pw";
     keywordsInput.value = keywords.join(", ");
     keywordsInput.spellcheck = false;
     keywordsInput.autocomplete = "off";
-    kwField.appendChild(kwLab);
     kwField.appendChild(keywordsInput);
     kwSection.appendChild(kwField);
     body.appendChild(kwSection);
@@ -5172,27 +5367,36 @@
     decTitle.textContent = "加解密密钥";
     decSection.appendChild(decTitle);
 
-    const curEnv = currentCryptoEnv();
-    const curEnvBar = document.createElement("div");
-    curEnvBar.className = "api-settings-env api-settings-env-" + curEnv;
-    curEnvBar.innerHTML =
-      '<span class="env-dot"></span><span>当前站点：<b>' +
-      (curEnv === "prod" ? "生产环境" : "测试环境") +
-      "</b>（" +
-      escapeText(window.location.hostname || "unknown") +
-      "）· 解密时自动匹配可用私钥</span>";
-    decSection.appendChild(curEnvBar);
-
-    const decHint = document.createElement("div");
-    decHint.className = "api-settings-hint";
-    decHint.textContent =
-      "私钥用于解密（解出报文里的会话密钥），公钥用于加密（请求详情里手动加密）。" +
-      "解密时会自动尝试所有已配置的私钥，哪把能解开就用哪把——" +
-      "因此即使测试站部署的是生产密钥，也能正常解密，无需手动切换。";
-    decSection.appendChild(decHint);
+    // 自动解密开关（放在密钥区最上方，最显眼）
+    const autoField = document.createElement("div");
+    autoField.className = "api-settings-switch-card" + (cfg.autoDecrypt !== false ? " is-on" : "");
+    const autoText = document.createElement("div");
+    autoText.className = "api-settings-switch-text";
+    const autoTitle = document.createElement("span");
+    autoTitle.className = "api-settings-switch-title";
+    autoTitle.textContent = "自动解密请求/响应体";
+    const autoDesc = document.createElement("span");
+    autoDesc.className = "api-settings-switch-desc";
+    autoDesc.textContent = "打开详情时自动解密加密报文";
+    autoText.appendChild(autoTitle);
+    autoText.appendChild(autoDesc);
+    const autoSwitch = document.createElement("button");
+    autoSwitch.type = "button";
+    autoSwitch.className = "api-settings-switch";
+    autoSwitch.setAttribute("role", "switch");
+    autoSwitch.setAttribute("aria-checked", cfg.autoDecrypt !== false ? "true" : "false");
+    autoSwitch.setAttribute("aria-label", "自动解密请求/响应体");
+    autoSwitch.onclick = () => {
+      const on = autoSwitch.getAttribute("aria-checked") !== "true";
+      autoSwitch.setAttribute("aria-checked", on ? "true" : "false");
+      autoField.classList.toggle("is-on", on);
+    };
+    autoField.appendChild(autoText);
+    autoField.appendChild(autoSwitch);
+    decSection.appendChild(autoField);
 
     // 通用：密钥输入分组
-    function buildKeyGroup(envKey, title, dotClass, desc) {
+    function buildKeyGroup(envKey, title, dotClass) {
       const group = document.createElement("div");
       group.className = "api-key-group";
 
@@ -5203,12 +5407,8 @@
       const groupTitle = document.createElement("span");
       groupTitle.className = "api-key-group-title";
       groupTitle.textContent = title;
-      const groupDesc = document.createElement("span");
-      groupDesc.className = "api-key-group-desc";
-      groupDesc.textContent = desc;
       groupHead.appendChild(dot);
       groupHead.appendChild(groupTitle);
-      groupHead.appendChild(groupDesc);
       group.appendChild(groupHead);
 
       const result = { group: group, inputs: {}, status: {} };
@@ -5243,10 +5443,9 @@
 
         let masked = true;
         const applyMask = () => {
-          input.style.color = masked ? "transparent" : "";
-          input.style.textShadow = masked ? "0 0 7px rgba(15,23,42,.55)" : "none";
-          input.style.caretColor = masked ? "#b45309" : "";
+          input.classList.toggle("is-masked", masked);
           toggle.textContent = masked ? "显示" : "隐藏";
+          toggle.setAttribute("aria-label", masked ? "显示密钥" : "隐藏密钥");
         };
         applyMask();
         toggle.onclick = () => {
@@ -5261,8 +5460,7 @@
           const pem = input.value.trim();
           if (!pem) {
             badge.textContent = "未配置";
-            badge.style.background = "#eef2f7";
-            badge.style.color = "#64748b";
+            badge.removeAttribute("data-state");
             status.textContent = "";
             status.dataset.state = "idle";
             result.status[item.field] = { ok: false, parsed: null, empty: true };
@@ -5274,15 +5472,13 @@
                 ? parseRsaPrivateKey(pem)
                 : parsePublicKeyPem(pem);
             badge.textContent = parsed.bits + " bit";
-            badge.style.background = "#ecfdf3";
-            badge.style.color = "#15803d";
+            badge.setAttribute("data-state", "ok");
             status.textContent = "格式有效";
             status.dataset.state = "ok";
             result.status[item.field] = { ok: true, parsed: parsed, empty: false };
           } catch (e) {
             badge.textContent = "格式错误";
-            badge.style.background = "#fef2f2";
-            badge.style.color = "#b91c1c";
+            badge.setAttribute("data-state", "warn");
             status.textContent = e && e.message ? e.message : String(e);
             status.dataset.state = "error";
             result.status[item.field] = { ok: false, parsed: null, error: e.message };
@@ -5310,25 +5506,19 @@
         validate();
       });
 
-      // 配对校验：私钥模数 vs 公钥
-      const pairRow = document.createElement("div");
-      pairRow.className = "api-key-pair";
+      // 分组头右侧：仅在「两边都有效但配不上」时提示，其余情况不显示
       const pairBadge = document.createElement("span");
       pairBadge.className = "detail-badge";
-      pairBadge.textContent = "未校验";
-      const pairText = document.createElement("span");
-      pairText.textContent = "私钥与公钥是否配对：";
-      pairRow.appendChild(pairText);
-      pairRow.appendChild(pairBadge);
-      group.appendChild(pairRow);
+      pairBadge.style.marginLeft = "auto";
+      pairBadge.style.display = "none";
+      groupHead.appendChild(pairBadge);
 
+      // 配对校验：私钥模数 vs 公钥（结果显示在分组头右侧）
       result.checkPair = () => {
         const priv = result.status.privateKey;
         const pub = result.status.publicKey;
         if (!priv || !priv.ok || !pub || !pub.ok) {
-          pairBadge.textContent = "需两者都有效";
-          pairBadge.style.background = "#eef2f7";
-          pairBadge.style.color = "#64748b";
+          pairBadge.style.display = "none";
           return;
         }
         try {
@@ -5344,18 +5534,14 @@
             }
           }
           if (same) {
-            pairBadge.textContent = "匹配";
-            pairBadge.style.background = "#ecfdf3";
-            pairBadge.style.color = "#15803d";
+            pairBadge.style.display = "none";
           } else {
-            pairBadge.textContent = "不匹配";
-            pairBadge.style.background = "#fef2f2";
-            pairBadge.style.color = "#b91c1c";
+            pairBadge.textContent = "公私钥不匹配";
+            pairBadge.style.display = "";
+            pairBadge.setAttribute("data-state", "warn");
           }
         } catch (e) {
-          pairBadge.textContent = "校验失败";
-          pairBadge.style.background = "#fef2f2";
-          pairBadge.style.color = "#b91c1c";
+          pairBadge.style.display = "none";
         }
       };
 
@@ -5368,43 +5554,10 @@
       return result;
     }
 
-    const testGroup = buildKeyGroup(
-      "test",
-      "测试环境",
-      "dot-test",
-      "24.x.x.x"
-    );
-    const prodGroup = buildKeyGroup(
-      "prod",
-      "生产环境",
-      "dot-prod",
-      "ybj.shanxi.gov.cn"
-    );
+    const testGroup = buildKeyGroup("test", "测试环境", "dot-test");
+    const prodGroup = buildKeyGroup("prod", "生产环境", "dot-prod");
     decSection.appendChild(testGroup.group);
     decSection.appendChild(prodGroup.group);
-
-    // 自动解密开关
-    const autoField = document.createElement("div");
-    autoField.className = "api-settings-field api-settings-switch-row";
-    const autoLab = document.createElement("label");
-    autoLab.className = "api-settings-switch-label";
-    autoLab.textContent = "自动解密请求/响应体";
-    const autoSwitch = document.createElement("input");
-    autoSwitch.type = "checkbox";
-    autoSwitch.checked = cfg.autoDecrypt !== false;
-    autoSwitch.style.cssText = "width:16px;height:16px;cursor:pointer;";
-    autoField.appendChild(autoLab);
-    autoField.appendChild(autoSwitch);
-    decSection.appendChild(autoField);
-
-    const tip = document.createElement("div");
-    tip.className = "api-settings-tip";
-    tip.innerHTML =
-      "<span>🔐</span><span>" +
-      "解密需要<b>该请求自己的会话密钥</b>：脚本从请求信封的 encKey 解出，再用于解密对应响应。" +
-      "因此请确保监控在页面发起请求前已开启。私钥只保存在本机。" +
-      "</span>";
-    decSection.appendChild(tip);
     body.appendChild(decSection);
 
     // ---- 敏感字段加密（cw / pw 业务侧字段级 AES） ----
@@ -5415,38 +5568,78 @@
     fieldTitle.textContent = "敏感字段加密";
     fieldSection.appendChild(fieldTitle);
 
-    const fieldHint = document.createElement("div");
-    fieldHint.className = "api-settings-hint";
-    fieldHint.textContent =
-      "业务侧会把部分明文字段再加密一次（如 EMPNO、证件号、人员编号、AccessToken）。" +
-      "配置后，请求体 / 响应体 / 存储面板中的这些字段旁会出现「解密」按钮。";
-    fieldSection.appendChild(fieldHint);
-
-    // 通用字段输入
     const fieldInputs = {};
-    function addFieldRow(label, key, placeholder, hintText) {
+
+    // 单个密钥输入：与 RSA 密钥一致的「显示 / 隐藏」遮罩
+    function buildSecretInput(key, placeholder) {
       const wrap = document.createElement("div");
       wrap.className = "api-settings-field";
       const lab = document.createElement("label");
-      lab.textContent = label;
-      wrap.appendChild(lab);
+      lab.textContent = labelOfSecret(key);
+      const badge = document.createElement("span");
+      badge.className = "badge";
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "key-toggle";
+      toggle.textContent = "显示";
+      lab.appendChild(badge);
+      lab.appendChild(toggle);
+
       const input = document.createElement("input");
       input.type = "text";
+      input.className = "api-field-input";
       input.placeholder = placeholder || "";
       input.spellcheck = false;
       input.autocomplete = "off";
       input.value = cfg[key] || "";
-      if (hintText) {
-        const h = document.createElement("div");
-        h.className = "api-settings-key-status";
-        h.textContent = hintText;
-        wrap.appendChild(input);
-        wrap.appendChild(h);
-      } else {
-        wrap.appendChild(input);
-      }
-      fieldSection.appendChild(wrap);
+
+      const refresh = () => {
+        const v = input.value.trim();
+        if (!v) {
+          badge.textContent = "未配置";
+          badge.removeAttribute("data-state");
+        } else if (v.length === 16) {
+          badge.textContent = "16 位";
+          badge.setAttribute("data-state", "ok");
+        } else {
+          badge.textContent = v.length + " 位";
+          badge.setAttribute("data-state", "warn");
+        }
+      };
+      refresh();
+      input.addEventListener("input", refresh);
+
+      let masked = true;
+      const applyMask = () => {
+        // 空值没有可隐藏的内容，保持占位符正常显示
+        const shouldMask = masked && !!input.value.trim();
+        input.classList.toggle("is-masked", shouldMask);
+        toggle.textContent = masked ? "显示" : "隐藏";
+      };
+      applyMask();
+      input.addEventListener("input", applyMask);
+      toggle.onclick = () => {
+        masked = !masked;
+        applyMask();
+      };
+
+      wrap.appendChild(lab);
+      wrap.appendChild(input);
       fieldInputs[key] = input;
+      return wrap;
+    }
+
+    // 按配置项反推显示名
+    function labelOfSecret(key) {
+      if (key === "cwParamsAesKey") return "paramsAesKey（出入参）";
+      if (key === "cwTokenAesKey") return "tokenAesKey（令牌）";
+      if (key === "pwTokenPassword") return "AES.token.password";
+      if (key === "pwTokenSalt") return "AES.token.salt（IV）";
+      if (key === "pwPsnNoPassword") return "AES.psnNo.password";
+      if (key === "pwPsnNoSalt") return "AES.psnNo.salt（IV）";
+      if (key === "pwCertNoPassword") return "AES.certNo.password";
+      if (key === "pwCertNoSalt") return "AES.certNo.salt（IV）";
+      return key;
     }
 
     // cw（单位端）：AES-128-ECB + Base64
@@ -5456,26 +5649,14 @@
     cwHead.className = "api-key-group-head";
     cwHead.innerHTML =
       '<span class="env-dot dot-test"></span>' +
-      '<span class="api-key-group-title">单位端 cw · AES-128-ECB</span>' +
-      '<span class="api-key-group-desc">输出 Base64</span>';
+      '<span class="api-key-group-title">单位端 cw</span>';
     cwGroup.appendChild(cwHead);
+    const cwGrid = document.createElement("div");
+    cwGrid.className = "api-key-grid";
+    cwGrid.appendChild(buildSecretInput("cwParamsAesKey", "ggfw.jiaMiBiz.paramsAesKey"));
+    cwGrid.appendChild(buildSecretInput("cwTokenAesKey", "ggfw.jiaMiBiz.tokenAesKey"));
+    cwGroup.appendChild(cwGrid);
     fieldSection.appendChild(cwGroup);
-    addFieldRow(
-      "paramsAesKey（出入参）",
-      "cwParamsAesKey",
-      "16 位，如 ggfw.jiaMiBiz.paramsAesKey",
-      "用于 EMPID / EMPNO 等业务字段"
-    );
-    addFieldRow(
-      "tokenAesKey（令牌）",
-      "cwTokenAesKey",
-      "16 位，如 ggfw.jiaMiBiz.tokenAesKey",
-      "用于 ACCESSTOKEN / REFRESHTOKEN，以及 Cookie 的 service-mall-*token"
-    );
-    // 把 cw 的输入挪进分组
-    ["cwParamsAesKey", "cwTokenAesKey"].forEach((k) => {
-      cwGroup.appendChild(fieldInputs[k].parentElement);
-    });
 
     // pw（个人端）：AES-128-CBC + Hex
     const pwGroup = document.createElement("div");
@@ -5484,33 +5665,22 @@
     pwHead.className = "api-key-group-head";
     pwHead.innerHTML =
       '<span class="env-dot dot-prod"></span>' +
-      '<span class="api-key-group-title">个人端 pw · AES-128-CBC</span>' +
-      '<span class="api-key-group-desc">输出 Hex，key + iv</span>';
+      '<span class="api-key-group-title">个人端 pw</span>';
     pwGroup.appendChild(pwHead);
+    const pwGrid = document.createElement("div");
+    pwGrid.className = "api-key-grid";
+    [
+      ["pwTokenPassword", "16 位"],
+      ["pwTokenSalt", "16 位 IV"],
+      ["pwPsnNoPassword", "16 位"],
+      ["pwPsnNoSalt", "16 位 IV"],
+      ["pwCertNoPassword", "16 位"],
+      ["pwCertNoSalt", "16 位 IV"],
+    ].forEach(([k, ph]) => {
+      pwGrid.appendChild(buildSecretInput(k, ph));
+    });
+    pwGroup.appendChild(pwGrid);
     fieldSection.appendChild(pwGroup);
-    addFieldRow("AES.token.password", "pwTokenPassword", "16 位");
-    addFieldRow("AES.token.salt（IV）", "pwTokenSalt", "16 位");
-    addFieldRow("AES.psnNo.password", "pwPsnNoPassword", "16 位");
-    addFieldRow("AES.psnNo.salt（IV）", "pwPsnNoSalt", "16 位");
-    addFieldRow("AES.certNo.password", "pwCertNoPassword", "16 位");
-    addFieldRow("AES.certNo.salt（IV）", "pwCertNoSalt", "16 位");
-    ["pwTokenPassword", "pwTokenSalt", "pwPsnNoPassword", "pwPsnNoSalt", "pwCertNoPassword", "pwCertNoSalt"].forEach(
-      (k) => {
-        pwGroup.appendChild(fieldInputs[k].parentElement);
-      }
-    );
-
-    // 出参脱敏字段提示
-    const desensitizeTip = document.createElement("div");
-    desensitizeTip.className = "api-settings-tip";
-    desensitizeTip.innerHTML =
-      "<span>🧩</span><span>" +
-      "字段名匹配：<code>accessToken / refreshToken / empId / empNo</code> 走 cw；" +
-      "<code>certNo / psnNo</code> 走 pw。" +
-      "带分隔符前缀的名称（如 Cookie <code>service-mall-accesstoken</code>）按后缀命中。" +
-      "密钥只保存在本机。" +
-      "</span>";
-    fieldSection.appendChild(desensitizeTip);
 
     body.appendChild(fieldSection);
     panel.appendChild(body);
@@ -5611,7 +5781,7 @@
         testPublicKey: testGroup.inputs.publicKey.value.trim(),
         prodPrivateKey: prodGroup.inputs.privateKey.value.trim(),
         prodPublicKey: prodGroup.inputs.publicKey.value.trim(),
-        autoDecrypt: autoSwitch.checked,
+        autoDecrypt: autoSwitch.getAttribute("aria-checked") === "true",
         cwParamsAesKey: fieldInputs.cwParamsAesKey.value.trim(),
         cwTokenAesKey: fieldInputs.cwTokenAesKey.value.trim(),
         pwTokenPassword: fieldInputs.pwTokenPassword.value.trim(),
@@ -7255,6 +7425,8 @@
   // ---- JSON 树视图 ----
   function createJsonTree(doc, value, options) {
     options = options || {};
+    // 字段级解密上下文：请求 URL（详情页）或页面地址（存储面板）
+    const fieldContextUrl = options.contextUrl || "";
     const root = doc.createElement("div");
     root.className = "jt-root";
     let nodeBudget = JSON_VIEW_MAX_NODES;
@@ -7308,7 +7480,7 @@
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
         if (!decrypted) {
-          const r = decryptFieldValue(key, v);
+          const r = decryptFieldValue(key, v, fieldContextUrl);
           if (!r.ok) {
             btn.textContent = "解密失败";
             btn.className = "jt-field-btn is-error";
@@ -7339,7 +7511,7 @@
 
     function renderPrimitive(v, key) {
       // 字段级敏感字段：值 + 解密按钮（需要容器同时容纳两者）
-      if (typeof v === "string" && v && isFieldDecryptable(key, v)) {
+      if (typeof v === "string" && v && isFieldDecryptable(key, v, fieldContextUrl)) {
         const wrap = doc.createElement("span");
         wrap.className = "jt-field-wrap";
         renderFieldValueWithToggle(wrap, v, key);
@@ -7936,7 +8108,9 @@
 
       // 美化后 → 树形 / 表格；未美化 → 原文 JSON
       if (beautified && cls.kind === "json") {
-        bodyWrap.appendChild(createJsonTree(doc, cls.data));
+        bodyWrap.appendChild(
+          createJsonTree(doc, cls.data, { contextUrl: options.url || "" })
+        );
       } else if (beautified && cls.kind === "form") {
         bodyWrap.appendChild(createFormPanel(doc, cls.text, sourceBody(), null));
       } else {
@@ -7946,7 +8120,7 @@
 
         // 原文视图无法逐字段插入按钮：提示可切到树形视图按字段解密
         if (cls.kind === "json") {
-          const fieldCount = countDecryptableFields(cls.data, 0);
+          const fieldCount = countDecryptableFields(cls.data, 0, options.url || "");
           if (fieldCount > 0) {
             const hint = doc.createElement("div");
             hint.className = "detail-field-hint";

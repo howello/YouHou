@@ -33,7 +33,7 @@
         }
         @keyframes apiSettingsFade { from { opacity: 0; } to { opacity: 1; } }
         .api-settings-panel {
-          width: min(520px, 94vw);
+          width: min(600px, 94vw);
           max-height: 88vh;
           display: flex;
           flex-direction: column;
@@ -71,12 +71,14 @@
         .api-settings-field:last-child { margin-bottom: 0; }
         .api-settings-field label {
           display: flex; align-items: center; gap: 6px;
-          font-size: 12px; font-weight: 600; color: #334155; margin-bottom: 5px;
+          font-size: 12px; font-weight: 600; color: #0f172a; margin-bottom: 5px;
         }
         .api-settings-field .badge {
           font-size: 10px; font-weight: 600; padding: 1px 6px;
           border-radius: 999px; background: #eef2f7; color: #64748b; letter-spacing: .3px;
         }
+        .api-settings-field .badge[data-state="ok"] { background: #ecfdf3; color: #15803d; }
+        .api-settings-field .badge[data-state="warn"] { background: #fef2f2; color: #b91c1c; }
         .api-settings-field input {
           width: 100%; box-sizing: border-box;
           padding: 9px 11px;
@@ -102,10 +104,31 @@
         }
         .api-settings-key-status[data-state="ok"] { color: #15803d; }
         .api-settings-key-status[data-state="error"] { color: #b91c1c; }
-        .api-settings-switch-row {
+        /* 自动解密：独立开关卡片，放在密钥区最上方 */
+        .api-settings-switch-card {
           display: flex; align-items: center; justify-content: space-between;
-          gap: 10px; padding: 8px 0 0;
+          gap: 12px; margin-bottom: 12px; padding: 12px 14px;
+          border: 1px solid #dbeafe; border-radius: 10px;
+          background: linear-gradient(180deg, #f0f7ff 0%, #f8fbff 100%);
         }
+        .api-settings-switch-card.is-on { border-color: #2196F3; background: #eaf4ff; }
+        .api-settings-switch-text { display: flex; flex-direction: column; gap: 2px; }
+        .api-settings-switch-title { font-size: 13.5px; font-weight: 600; color: #0f172a; }
+        .api-settings-switch-desc { font-size: 11.5px; color: #64748b; }
+        .api-settings-switch {
+          position: relative; width: 40px; height: 22px; flex-shrink: 0;
+          border-radius: 999px; border: none; cursor: pointer;
+          background: #cbd5e1; transition: background .18s;
+          padding: 0;
+        }
+        .api-settings-switch::after {
+          content: ""; position: absolute; top: 3px; left: 3px;
+          width: 16px; height: 16px; border-radius: 50%;
+          background: #fff; box-shadow: 0 1px 3px rgba(15,23,42,.3);
+          transition: transform .18s;
+        }
+        .api-settings-switch[aria-checked="true"] { background: #2196F3; }
+        .api-settings-switch[aria-checked="true"]::after { transform: translateX(18px); }
         .api-settings-switch-label { margin: 0 !important; font-weight: 500 !important; }
         .api-settings-env {
           display: flex; align-items: center; flex-wrap: wrap; gap: 7px;
@@ -132,12 +155,34 @@
         }
         .api-key-group-head {
           display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
-          margin-bottom: 8px; padding-bottom: 7px; border-bottom: 1px dashed #e8eef5;
+          margin-bottom: 10px; padding-bottom: 7px; border-bottom: 1px dashed #e8eef5;
         }
-        .api-key-group-title { font-size: 12.5px; font-weight: 600; color: #111827; }
+        .api-key-group-title { font-size: 13px; font-weight: 600; color: #111827; }
+        .api-key-group-head .detail-badge[data-state="warn"] {
+          background: #fef2f2; color: #b91c1c;
+        }
         .api-key-group-desc { font-size: 11px; color: #94a3b8; font-family: ui-monospace, Consolas, monospace; }
-        .api-key-group .api-settings-field { margin-bottom: 8px; }
-        .api-key-group .api-settings-field label { font-size: 11.5px; }
+        .api-key-group .api-settings-field { margin-bottom: 10px; }
+        .api-key-group .api-settings-field label { font-size: 12px; }
+        /* 敏感字段密钥：两列网格，密文遮罩与 RSA 密钥一致 */
+        .api-key-grid {
+          display: grid; grid-template-columns: 1fr 1fr; gap: 10px 12px;
+        }
+        .api-key-grid .api-settings-field { margin-bottom: 0; }
+        @media (max-width: 640px) { .api-key-grid { grid-template-columns: 1fr; } }
+        .api-field-input {
+          width: 100%; box-sizing: border-box; padding: 8px 10px;
+          border: 1px solid #d8e0ea; border-radius: 8px;
+          font-size: 12.5px; color: #0f172a; background: #fbfdff;
+          outline: none;
+          font-family: ui-monospace, Consolas, "SFMono-Regular", monospace;
+          transition: border-color .15s, box-shadow .15s, background .15s;
+        }
+        .api-field-input:focus {
+          border-color: #2196F3; background: #fff;
+          box-shadow: 0 0 0 3px rgba(33,150,243,.14);
+        }
+        .api-field-input.is-masked { letter-spacing: .5px; }
         .api-key-textarea {
           width: 100%; box-sizing: border-box;
           padding: 8px 10px; border: 1px solid #d8e0ea; border-radius: 8px;
@@ -146,6 +191,13 @@
           font-family: ui-monospace, Consolas, "SFMono-Regular", monospace;
           transition: border-color .15s, box-shadow .15s, background .15s;
         }
+        .api-key-textarea.is-masked,
+        .api-field-input.is-masked {
+          color: transparent !important;
+          text-shadow: 0 0 6px rgba(15, 23, 42, .65);
+          caret-color: transparent;
+        }
+        .api-field-input.is-masked::placeholder { color: transparent; }
         .api-key-pair {
           display: flex; align-items: center; gap: 7px;
           margin: 2px 0 6px; font-size: 11px; color: #7b8794;
@@ -192,6 +244,23 @@
           .api-settings-field input { background: #0f172a; border-color: #334155; color: #e2e8f0; }
           .api-settings-field input:focus { background: #0b1220; }
           .api-settings-tip { background: #172554; border-color: #1e3a8a; color: #93c5fd; }
+          .api-settings-switch-card { background: #16233a; border-color: #334155; }
+          .api-settings-switch-card.is-on { background: #1a2f4a; border-color: #2563eb; }
+          .api-settings-switch-title { color: #e2e8f0; }
+          .api-settings-switch-desc { color: #94a3b8; }
+          .api-settings-field .badge { background: #27364a; color: #94a3b8; }
+          .api-settings-field .badge[data-state="ok"] { background: #14351f; color: #4ade80; }
+          .api-settings-field .badge[data-state="warn"] { background: #3a1a1a; color: #f87171; }
+          .api-key-group { background: #16233a; border-color: #334155; }
+          .api-key-group-title { color: #e2e8f0; }
+          .api-key-group-head { border-bottom-color: #334155; }
+          .api-key-group-head .detail-badge[data-state="warn"] {
+            background: #3a1a1a; color: #f87171;
+          }
+          .api-key-textarea { background: #0f172a; border-color: #334155; color: #e2e8f0; }
+          .api-field-input { background: #0f172a; border-color: #334155; color: #e2e8f0; }
+          .api-field-input:focus { background: #0b1220; }
+          .api-key-pair { color: #94a3b8; }
           .api-settings-foot { background: #16233a; border-top-color: #334155; }
           .api-settings-btn.ghost { background: #27364a; border-color: #3b4a61; color: #cbd5e1; }
           .api-settings-btn.ghost:hover { background: #334155; }
@@ -223,9 +292,18 @@
     const headText = document.createElement("div");
     const title = document.createElement("h3");
     title.textContent = "API 监控设置";
+    // 副标题直接显示当前站点环境
+    const curEnv = currentCryptoEnv();
     const sub = document.createElement("div");
     sub.className = "sub";
-    sub.textContent = "配置监控关键字与生产/测试两套 RSA 密钥";
+    sub.innerHTML =
+      '<span class="env-dot ' +
+      (curEnv === "prod" ? "dot-prod" : "dot-test") +
+      '"></span>当前站点：' +
+      (curEnv === "prod" ? "生产环境" : "测试环境") +
+      "（" +
+      escapeText(window.location.hostname || "unknown") +
+      "）";
     headText.appendChild(title);
     headText.appendChild(sub);
     const closeBtn = document.createElement("button");
@@ -248,26 +326,15 @@
     kwTitle.className = "api-settings-section-title";
     kwTitle.textContent = "监控 URL 关键字";
     kwSection.appendChild(kwTitle);
-    const kwHint = document.createElement("div");
-    kwHint.className = "api-settings-hint";
-    kwHint.textContent = "多个关键字用英文逗号分隔；URL 包含任一关键字时才会被监控。";
-    kwSection.appendChild(kwHint);
 
     const kwField = document.createElement("div");
     kwField.className = "api-settings-field";
-    const kwLab = document.createElement("label");
-    kwLab.textContent = "关键字";
-    const kwBadge = document.createElement("span");
-    kwBadge.className = "badge";
-    kwBadge.textContent = "逗号分隔";
-    kwLab.appendChild(kwBadge);
     const keywordsInput = document.createElement("input");
     keywordsInput.type = "text";
-    keywordsInput.placeholder = "例如：has-pss-cw-local, hsa-pss-pw";
+    keywordsInput.placeholder = "多个关键字用英文逗号分隔，如 has-pss-cw-local, hsa-pss-pw";
     keywordsInput.value = keywords.join(", ");
     keywordsInput.spellcheck = false;
     keywordsInput.autocomplete = "off";
-    kwField.appendChild(kwLab);
     kwField.appendChild(keywordsInput);
     kwSection.appendChild(kwField);
     body.appendChild(kwSection);
@@ -280,27 +347,36 @@
     decTitle.textContent = "加解密密钥";
     decSection.appendChild(decTitle);
 
-    const curEnv = currentCryptoEnv();
-    const curEnvBar = document.createElement("div");
-    curEnvBar.className = "api-settings-env api-settings-env-" + curEnv;
-    curEnvBar.innerHTML =
-      '<span class="env-dot"></span><span>当前站点：<b>' +
-      (curEnv === "prod" ? "生产环境" : "测试环境") +
-      "</b>（" +
-      escapeText(window.location.hostname || "unknown") +
-      "）· 解密时自动匹配可用私钥</span>";
-    decSection.appendChild(curEnvBar);
-
-    const decHint = document.createElement("div");
-    decHint.className = "api-settings-hint";
-    decHint.textContent =
-      "私钥用于解密（解出报文里的会话密钥），公钥用于加密（请求详情里手动加密）。" +
-      "解密时会自动尝试所有已配置的私钥，哪把能解开就用哪把——" +
-      "因此即使测试站部署的是生产密钥，也能正常解密，无需手动切换。";
-    decSection.appendChild(decHint);
+    // 自动解密开关（放在密钥区最上方，最显眼）
+    const autoField = document.createElement("div");
+    autoField.className = "api-settings-switch-card" + (cfg.autoDecrypt !== false ? " is-on" : "");
+    const autoText = document.createElement("div");
+    autoText.className = "api-settings-switch-text";
+    const autoTitle = document.createElement("span");
+    autoTitle.className = "api-settings-switch-title";
+    autoTitle.textContent = "自动解密请求/响应体";
+    const autoDesc = document.createElement("span");
+    autoDesc.className = "api-settings-switch-desc";
+    autoDesc.textContent = "打开详情时自动解密加密报文";
+    autoText.appendChild(autoTitle);
+    autoText.appendChild(autoDesc);
+    const autoSwitch = document.createElement("button");
+    autoSwitch.type = "button";
+    autoSwitch.className = "api-settings-switch";
+    autoSwitch.setAttribute("role", "switch");
+    autoSwitch.setAttribute("aria-checked", cfg.autoDecrypt !== false ? "true" : "false");
+    autoSwitch.setAttribute("aria-label", "自动解密请求/响应体");
+    autoSwitch.onclick = () => {
+      const on = autoSwitch.getAttribute("aria-checked") !== "true";
+      autoSwitch.setAttribute("aria-checked", on ? "true" : "false");
+      autoField.classList.toggle("is-on", on);
+    };
+    autoField.appendChild(autoText);
+    autoField.appendChild(autoSwitch);
+    decSection.appendChild(autoField);
 
     // 通用：密钥输入分组
-    function buildKeyGroup(envKey, title, dotClass, desc) {
+    function buildKeyGroup(envKey, title, dotClass) {
       const group = document.createElement("div");
       group.className = "api-key-group";
 
@@ -311,12 +387,8 @@
       const groupTitle = document.createElement("span");
       groupTitle.className = "api-key-group-title";
       groupTitle.textContent = title;
-      const groupDesc = document.createElement("span");
-      groupDesc.className = "api-key-group-desc";
-      groupDesc.textContent = desc;
       groupHead.appendChild(dot);
       groupHead.appendChild(groupTitle);
-      groupHead.appendChild(groupDesc);
       group.appendChild(groupHead);
 
       const result = { group: group, inputs: {}, status: {} };
@@ -351,10 +423,9 @@
 
         let masked = true;
         const applyMask = () => {
-          input.style.color = masked ? "transparent" : "";
-          input.style.textShadow = masked ? "0 0 7px rgba(15,23,42,.55)" : "none";
-          input.style.caretColor = masked ? "#b45309" : "";
+          input.classList.toggle("is-masked", masked);
           toggle.textContent = masked ? "显示" : "隐藏";
+          toggle.setAttribute("aria-label", masked ? "显示密钥" : "隐藏密钥");
         };
         applyMask();
         toggle.onclick = () => {
@@ -369,8 +440,7 @@
           const pem = input.value.trim();
           if (!pem) {
             badge.textContent = "未配置";
-            badge.style.background = "#eef2f7";
-            badge.style.color = "#64748b";
+            badge.removeAttribute("data-state");
             status.textContent = "";
             status.dataset.state = "idle";
             result.status[item.field] = { ok: false, parsed: null, empty: true };
@@ -382,15 +452,13 @@
                 ? parseRsaPrivateKey(pem)
                 : parsePublicKeyPem(pem);
             badge.textContent = parsed.bits + " bit";
-            badge.style.background = "#ecfdf3";
-            badge.style.color = "#15803d";
+            badge.setAttribute("data-state", "ok");
             status.textContent = "格式有效";
             status.dataset.state = "ok";
             result.status[item.field] = { ok: true, parsed: parsed, empty: false };
           } catch (e) {
             badge.textContent = "格式错误";
-            badge.style.background = "#fef2f2";
-            badge.style.color = "#b91c1c";
+            badge.setAttribute("data-state", "warn");
             status.textContent = e && e.message ? e.message : String(e);
             status.dataset.state = "error";
             result.status[item.field] = { ok: false, parsed: null, error: e.message };
@@ -418,25 +486,19 @@
         validate();
       });
 
-      // 配对校验：私钥模数 vs 公钥
-      const pairRow = document.createElement("div");
-      pairRow.className = "api-key-pair";
+      // 分组头右侧：仅在「两边都有效但配不上」时提示，其余情况不显示
       const pairBadge = document.createElement("span");
       pairBadge.className = "detail-badge";
-      pairBadge.textContent = "未校验";
-      const pairText = document.createElement("span");
-      pairText.textContent = "私钥与公钥是否配对：";
-      pairRow.appendChild(pairText);
-      pairRow.appendChild(pairBadge);
-      group.appendChild(pairRow);
+      pairBadge.style.marginLeft = "auto";
+      pairBadge.style.display = "none";
+      groupHead.appendChild(pairBadge);
 
+      // 配对校验：私钥模数 vs 公钥（结果显示在分组头右侧）
       result.checkPair = () => {
         const priv = result.status.privateKey;
         const pub = result.status.publicKey;
         if (!priv || !priv.ok || !pub || !pub.ok) {
-          pairBadge.textContent = "需两者都有效";
-          pairBadge.style.background = "#eef2f7";
-          pairBadge.style.color = "#64748b";
+          pairBadge.style.display = "none";
           return;
         }
         try {
@@ -452,18 +514,14 @@
             }
           }
           if (same) {
-            pairBadge.textContent = "匹配";
-            pairBadge.style.background = "#ecfdf3";
-            pairBadge.style.color = "#15803d";
+            pairBadge.style.display = "none";
           } else {
-            pairBadge.textContent = "不匹配";
-            pairBadge.style.background = "#fef2f2";
-            pairBadge.style.color = "#b91c1c";
+            pairBadge.textContent = "公私钥不匹配";
+            pairBadge.style.display = "";
+            pairBadge.setAttribute("data-state", "warn");
           }
         } catch (e) {
-          pairBadge.textContent = "校验失败";
-          pairBadge.style.background = "#fef2f2";
-          pairBadge.style.color = "#b91c1c";
+          pairBadge.style.display = "none";
         }
       };
 
@@ -476,43 +534,10 @@
       return result;
     }
 
-    const testGroup = buildKeyGroup(
-      "test",
-      "测试环境",
-      "dot-test",
-      "24.x.x.x"
-    );
-    const prodGroup = buildKeyGroup(
-      "prod",
-      "生产环境",
-      "dot-prod",
-      "ybj.shanxi.gov.cn"
-    );
+    const testGroup = buildKeyGroup("test", "测试环境", "dot-test");
+    const prodGroup = buildKeyGroup("prod", "生产环境", "dot-prod");
     decSection.appendChild(testGroup.group);
     decSection.appendChild(prodGroup.group);
-
-    // 自动解密开关
-    const autoField = document.createElement("div");
-    autoField.className = "api-settings-field api-settings-switch-row";
-    const autoLab = document.createElement("label");
-    autoLab.className = "api-settings-switch-label";
-    autoLab.textContent = "自动解密请求/响应体";
-    const autoSwitch = document.createElement("input");
-    autoSwitch.type = "checkbox";
-    autoSwitch.checked = cfg.autoDecrypt !== false;
-    autoSwitch.style.cssText = "width:16px;height:16px;cursor:pointer;";
-    autoField.appendChild(autoLab);
-    autoField.appendChild(autoSwitch);
-    decSection.appendChild(autoField);
-
-    const tip = document.createElement("div");
-    tip.className = "api-settings-tip";
-    tip.innerHTML =
-      "<span>🔐</span><span>" +
-      "解密需要<b>该请求自己的会话密钥</b>：脚本从请求信封的 encKey 解出，再用于解密对应响应。" +
-      "因此请确保监控在页面发起请求前已开启。私钥只保存在本机。" +
-      "</span>";
-    decSection.appendChild(tip);
     body.appendChild(decSection);
 
     // ---- 敏感字段加密（cw / pw 业务侧字段级 AES） ----
@@ -523,38 +548,78 @@
     fieldTitle.textContent = "敏感字段加密";
     fieldSection.appendChild(fieldTitle);
 
-    const fieldHint = document.createElement("div");
-    fieldHint.className = "api-settings-hint";
-    fieldHint.textContent =
-      "业务侧会把部分明文字段再加密一次（如 EMPNO、证件号、人员编号、AccessToken）。" +
-      "配置后，请求体 / 响应体 / 存储面板中的这些字段旁会出现「解密」按钮。";
-    fieldSection.appendChild(fieldHint);
-
-    // 通用字段输入
     const fieldInputs = {};
-    function addFieldRow(label, key, placeholder, hintText) {
+
+    // 单个密钥输入：与 RSA 密钥一致的「显示 / 隐藏」遮罩
+    function buildSecretInput(key, placeholder) {
       const wrap = document.createElement("div");
       wrap.className = "api-settings-field";
       const lab = document.createElement("label");
-      lab.textContent = label;
-      wrap.appendChild(lab);
+      lab.textContent = labelOfSecret(key);
+      const badge = document.createElement("span");
+      badge.className = "badge";
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "key-toggle";
+      toggle.textContent = "显示";
+      lab.appendChild(badge);
+      lab.appendChild(toggle);
+
       const input = document.createElement("input");
       input.type = "text";
+      input.className = "api-field-input";
       input.placeholder = placeholder || "";
       input.spellcheck = false;
       input.autocomplete = "off";
       input.value = cfg[key] || "";
-      if (hintText) {
-        const h = document.createElement("div");
-        h.className = "api-settings-key-status";
-        h.textContent = hintText;
-        wrap.appendChild(input);
-        wrap.appendChild(h);
-      } else {
-        wrap.appendChild(input);
-      }
-      fieldSection.appendChild(wrap);
+
+      const refresh = () => {
+        const v = input.value.trim();
+        if (!v) {
+          badge.textContent = "未配置";
+          badge.removeAttribute("data-state");
+        } else if (v.length === 16) {
+          badge.textContent = "16 位";
+          badge.setAttribute("data-state", "ok");
+        } else {
+          badge.textContent = v.length + " 位";
+          badge.setAttribute("data-state", "warn");
+        }
+      };
+      refresh();
+      input.addEventListener("input", refresh);
+
+      let masked = true;
+      const applyMask = () => {
+        // 空值没有可隐藏的内容，保持占位符正常显示
+        const shouldMask = masked && !!input.value.trim();
+        input.classList.toggle("is-masked", shouldMask);
+        toggle.textContent = masked ? "显示" : "隐藏";
+      };
+      applyMask();
+      input.addEventListener("input", applyMask);
+      toggle.onclick = () => {
+        masked = !masked;
+        applyMask();
+      };
+
+      wrap.appendChild(lab);
+      wrap.appendChild(input);
       fieldInputs[key] = input;
+      return wrap;
+    }
+
+    // 按配置项反推显示名
+    function labelOfSecret(key) {
+      if (key === "cwParamsAesKey") return "paramsAesKey（出入参）";
+      if (key === "cwTokenAesKey") return "tokenAesKey（令牌）";
+      if (key === "pwTokenPassword") return "AES.token.password";
+      if (key === "pwTokenSalt") return "AES.token.salt（IV）";
+      if (key === "pwPsnNoPassword") return "AES.psnNo.password";
+      if (key === "pwPsnNoSalt") return "AES.psnNo.salt（IV）";
+      if (key === "pwCertNoPassword") return "AES.certNo.password";
+      if (key === "pwCertNoSalt") return "AES.certNo.salt（IV）";
+      return key;
     }
 
     // cw（单位端）：AES-128-ECB + Base64
@@ -564,26 +629,14 @@
     cwHead.className = "api-key-group-head";
     cwHead.innerHTML =
       '<span class="env-dot dot-test"></span>' +
-      '<span class="api-key-group-title">单位端 cw · AES-128-ECB</span>' +
-      '<span class="api-key-group-desc">输出 Base64</span>';
+      '<span class="api-key-group-title">单位端 cw</span>';
     cwGroup.appendChild(cwHead);
+    const cwGrid = document.createElement("div");
+    cwGrid.className = "api-key-grid";
+    cwGrid.appendChild(buildSecretInput("cwParamsAesKey", "ggfw.jiaMiBiz.paramsAesKey"));
+    cwGrid.appendChild(buildSecretInput("cwTokenAesKey", "ggfw.jiaMiBiz.tokenAesKey"));
+    cwGroup.appendChild(cwGrid);
     fieldSection.appendChild(cwGroup);
-    addFieldRow(
-      "paramsAesKey（出入参）",
-      "cwParamsAesKey",
-      "16 位，如 ggfw.jiaMiBiz.paramsAesKey",
-      "用于 EMPID / EMPNO 等业务字段"
-    );
-    addFieldRow(
-      "tokenAesKey（令牌）",
-      "cwTokenAesKey",
-      "16 位，如 ggfw.jiaMiBiz.tokenAesKey",
-      "用于 ACCESSTOKEN / REFRESHTOKEN，以及 Cookie 的 service-mall-*token"
-    );
-    // 把 cw 的输入挪进分组
-    ["cwParamsAesKey", "cwTokenAesKey"].forEach((k) => {
-      cwGroup.appendChild(fieldInputs[k].parentElement);
-    });
 
     // pw（个人端）：AES-128-CBC + Hex
     const pwGroup = document.createElement("div");
@@ -592,33 +645,22 @@
     pwHead.className = "api-key-group-head";
     pwHead.innerHTML =
       '<span class="env-dot dot-prod"></span>' +
-      '<span class="api-key-group-title">个人端 pw · AES-128-CBC</span>' +
-      '<span class="api-key-group-desc">输出 Hex，key + iv</span>';
+      '<span class="api-key-group-title">个人端 pw</span>';
     pwGroup.appendChild(pwHead);
+    const pwGrid = document.createElement("div");
+    pwGrid.className = "api-key-grid";
+    [
+      ["pwTokenPassword", "16 位"],
+      ["pwTokenSalt", "16 位 IV"],
+      ["pwPsnNoPassword", "16 位"],
+      ["pwPsnNoSalt", "16 位 IV"],
+      ["pwCertNoPassword", "16 位"],
+      ["pwCertNoSalt", "16 位 IV"],
+    ].forEach(([k, ph]) => {
+      pwGrid.appendChild(buildSecretInput(k, ph));
+    });
+    pwGroup.appendChild(pwGrid);
     fieldSection.appendChild(pwGroup);
-    addFieldRow("AES.token.password", "pwTokenPassword", "16 位");
-    addFieldRow("AES.token.salt（IV）", "pwTokenSalt", "16 位");
-    addFieldRow("AES.psnNo.password", "pwPsnNoPassword", "16 位");
-    addFieldRow("AES.psnNo.salt（IV）", "pwPsnNoSalt", "16 位");
-    addFieldRow("AES.certNo.password", "pwCertNoPassword", "16 位");
-    addFieldRow("AES.certNo.salt（IV）", "pwCertNoSalt", "16 位");
-    ["pwTokenPassword", "pwTokenSalt", "pwPsnNoPassword", "pwPsnNoSalt", "pwCertNoPassword", "pwCertNoSalt"].forEach(
-      (k) => {
-        pwGroup.appendChild(fieldInputs[k].parentElement);
-      }
-    );
-
-    // 出参脱敏字段提示
-    const desensitizeTip = document.createElement("div");
-    desensitizeTip.className = "api-settings-tip";
-    desensitizeTip.innerHTML =
-      "<span>🧩</span><span>" +
-      "字段名匹配：<code>accessToken / refreshToken / empId / empNo</code> 走 cw；" +
-      "<code>certNo / psnNo</code> 走 pw。" +
-      "带分隔符前缀的名称（如 Cookie <code>service-mall-accesstoken</code>）按后缀命中。" +
-      "密钥只保存在本机。" +
-      "</span>";
-    fieldSection.appendChild(desensitizeTip);
 
     body.appendChild(fieldSection);
     panel.appendChild(body);
@@ -719,7 +761,7 @@
         testPublicKey: testGroup.inputs.publicKey.value.trim(),
         prodPrivateKey: prodGroup.inputs.privateKey.value.trim(),
         prodPublicKey: prodGroup.inputs.publicKey.value.trim(),
-        autoDecrypt: autoSwitch.checked,
+        autoDecrypt: autoSwitch.getAttribute("aria-checked") === "true",
         cwParamsAesKey: fieldInputs.cwParamsAesKey.value.trim(),
         cwTokenAesKey: fieldInputs.cwTokenAesKey.value.trim(),
         pwTokenPassword: fieldInputs.pwTokenPassword.value.trim(),

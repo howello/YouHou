@@ -419,6 +419,8 @@
   // ---- JSON 树视图 ----
   function createJsonTree(doc, value, options) {
     options = options || {};
+    // 字段级解密上下文：请求 URL（详情页）或页面地址（存储面板）
+    const fieldContextUrl = options.contextUrl || "";
     const root = doc.createElement("div");
     root.className = "jt-root";
     let nodeBudget = JSON_VIEW_MAX_NODES;
@@ -472,7 +474,7 @@
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
         if (!decrypted) {
-          const r = decryptFieldValue(key, v);
+          const r = decryptFieldValue(key, v, fieldContextUrl);
           if (!r.ok) {
             btn.textContent = "解密失败";
             btn.className = "jt-field-btn is-error";
@@ -503,7 +505,7 @@
 
     function renderPrimitive(v, key) {
       // 字段级敏感字段：值 + 解密按钮（需要容器同时容纳两者）
-      if (typeof v === "string" && v && isFieldDecryptable(key, v)) {
+      if (typeof v === "string" && v && isFieldDecryptable(key, v, fieldContextUrl)) {
         const wrap = doc.createElement("span");
         wrap.className = "jt-field-wrap";
         renderFieldValueWithToggle(wrap, v, key);
@@ -1100,7 +1102,9 @@
 
       // 美化后 → 树形 / 表格；未美化 → 原文 JSON
       if (beautified && cls.kind === "json") {
-        bodyWrap.appendChild(createJsonTree(doc, cls.data));
+        bodyWrap.appendChild(
+          createJsonTree(doc, cls.data, { contextUrl: options.url || "" })
+        );
       } else if (beautified && cls.kind === "form") {
         bodyWrap.appendChild(createFormPanel(doc, cls.text, sourceBody(), null));
       } else {
@@ -1110,7 +1114,7 @@
 
         // 原文视图无法逐字段插入按钮：提示可切到树形视图按字段解密
         if (cls.kind === "json") {
-          const fieldCount = countDecryptableFields(cls.data, 0);
+          const fieldCount = countDecryptableFields(cls.data, 0, options.url || "");
           if (fieldCount > 0) {
             const hint = doc.createElement("div");
             hint.className = "detail-field-hint";
