@@ -257,10 +257,13 @@
 
    **个人端 pw**（`AuthAspect.recursionDealData`）
 
-   | 配置项 | 对应 yml | 用途 |
+   | 设置页显示名 | 对应 yml | 用途 |
    |---|---|---|
-   | AES.token.password | `AES.token.password` | accessToken / refreshToken |
-   | AES.psnNo.password | `AES.psnNo.password` | psnNo / empNo 等人员编号字段 |
+   | paramsAesKey | `AES.psnNo.password` | psnNo / empNo 等人员编号字段 |
+   | tokenAesKey | `AES.token.password` | accessToken / refreshToken |
+
+   - 显示名与单位端保持一致（都是 paramsAesKey / tokenAesKey），便于对照填写；
+     两组配置**各存各的值**，互不影响
 
    - 算法与单位端**完全相同**：`SymmetricCrypto(AES, key)` → **AES-128-ECB/PKCS5Padding + Base64**
    - 只有一把密钥，**没有 IV**。`AES.*.salt` 在服务端只作 `@Value` 注入、从未被使用
@@ -281,7 +284,7 @@
 
    - 两端算法一致（ECB + Base64），差别只在密钥，因此**两端都会依次尝试**，不按密文形态排除
    - 每次解密后校验明文是否可读：错误密钥约有 0.6% 概率恰好通过 PKCS7 填充校验，会被这一步拦掉
-   - 字段名 `empNo` / `empId` / `psnNo` / `psnNoList` / `expertPsnNo` 在个人端统一使用 `AES.psnNo.password`
+   - 字段名 `empNo` / `empId` / `psnNo` / `psnNoList` / `expertPsnNo` 在个人端统一使用 `paramsAesKey`（即 `AES.psnNo.password`）
 
    **使用方式**：
 
@@ -333,7 +336,17 @@
 
 ### 4. 更新日志
 
-#### v2.15.3 (最新版)
+#### v2.15.4 (最新版)
+- **统一个人端密钥的显示名称**：设置页个人端的两个输入框改为 `paramsAesKey` / `tokenAesKey`，
+  与单位端一致，对照 yml 填写时不再需要记两套叫法
+  * 仍分「单位端 / 个人端」两组，各自独立保存，互不覆盖
+  * 内部字段重命名为 `pwParamsAesKey` / `pwTokenAesKey`
+  * 旧配置 `pwPsnNoPassword` / `pwTokenPassword` 读取时自动迁移，无需重填
+- **移除个人端无效配置项**：`pwCertNoPassword` / `pwCertNoSalt` / `pwPsnNoSalt` / `pwTokenSalt`
+  已全部删除（服务端未用于报文加密）
+
+#### v2.15.3
+
 - **修正个人端（pw）字段级加密算法**：此前按 CBC + Hex 实现，导致 psnNo / empNo / token 解密一律报
   「PKCS7 填充无效」。核对服务端 `AuthAspect.recursionDealData` 与 `GCMAESUtils` 源码后确认：
   * 实际是 `SymmetricCrypto(AES, psnNoPassword.getBytes())` → **AES-128-ECB/PKCS5 + Base64**，

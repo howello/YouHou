@@ -130,13 +130,13 @@
         : null;
     }
     if (envKey === "pwPsnNo") {
-      return c.pwPsnNoPassword
-        ? { kind: "pwPsnNo", key: c.pwPsnNoPassword, iv: "", mode: "ecb-base64", label: "AES.psnNo" }
+      return c.pwParamsAesKey
+        ? { kind: "pwPsnNo", key: c.pwParamsAesKey, iv: "", mode: "ecb-base64", label: "paramsAesKey" }
         : null;
     }
     if (envKey === "pwToken") {
-      return c.pwTokenPassword
-        ? { kind: "pwToken", key: c.pwTokenPassword, iv: "", mode: "ecb-base64", label: "AES.token" }
+      return c.pwTokenAesKey
+        ? { kind: "pwToken", key: c.pwTokenAesKey, iv: "", mode: "ecb-base64", label: "tokenAesKey" }
         : null;
     }
     return null;

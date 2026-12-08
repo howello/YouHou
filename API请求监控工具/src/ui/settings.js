@@ -625,8 +625,8 @@
     function labelOfSecret(key) {
       if (key === "cwParamsAesKey") return "paramsAesKey（出入参）";
       if (key === "cwTokenAesKey") return "tokenAesKey（令牌）";
-      if (key === "pwTokenPassword") return "AES.token.password";
-      if (key === "pwPsnNoPassword") return "AES.psnNo.password";
+      if (key === "pwParamsAesKey") return "paramsAesKey（出入参）";
+      if (key === "pwTokenAesKey") return "tokenAesKey（令牌）";
       return key;
     }
 
@@ -658,8 +658,8 @@
     const pwGrid = document.createElement("div");
     pwGrid.className = "api-key-grid";
     [
-      ["pwTokenPassword", "AES.token.password"],
-      ["pwPsnNoPassword", "AES.psnNo.password"],
+      ["pwParamsAesKey", "AES.psnNo.password"],
+      ["pwTokenAesKey", "AES.token.password"],
     ].forEach(([k, ph]) => {
       pwGrid.appendChild(buildSecretInput(k, ph));
     });
@@ -735,8 +735,8 @@
       const fieldKeys = [
         "cwParamsAesKey",
         "cwTokenAesKey",
-        "pwTokenPassword",
-        "pwPsnNoPassword",
+        "pwParamsAesKey",
+        "pwTokenAesKey",
       ];
       for (let i = 0; i < fieldKeys.length; i++) {
         const k = fieldKeys[i];
@@ -757,8 +757,8 @@
         autoDecrypt: autoSwitch.getAttribute("aria-checked") === "true",
         cwParamsAesKey: fieldInputs.cwParamsAesKey.value.trim(),
         cwTokenAesKey: fieldInputs.cwTokenAesKey.value.trim(),
-        pwTokenPassword: fieldInputs.pwTokenPassword.value.trim(),
-        pwPsnNoPassword: fieldInputs.pwPsnNoPassword.value.trim(),
+        pwParamsAesKey: fieldInputs.pwParamsAesKey.value.trim(),
+        pwTokenAesKey: fieldInputs.pwTokenAesKey.value.trim(),
       });
       saveDecryptConfig(next);
       // 配置变了：清掉已打开详情的解密缓存并重新解密，

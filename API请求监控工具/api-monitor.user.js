@@ -957,14 +957,21 @@
     cwEncFields: "ACCESSTOKEN,REFRESHTOKEN,EMPID,EMPNO",
 
     // pw（个人端）：AES-128-ECB/PKCS5Padding + Base64（与 cw 同算法，只是密钥不同）
-    //   AES.token.password : accessToken / refreshToken
-    //   AES.psnNo.password : psnNo / empNo 等人员编号字段
+    //   yml 里叫 AES.psnNo.password / AES.token.password，设置页统一显示
+    //   paramsAesKey / tokenAesKey，与单位端一致，便于对照填写
     //   注：AES.*.salt 在服务端只注入、从未使用；certNo 只脱敏不加密
-    pwTokenPassword: "",
-    pwPsnNoPassword: "",
+    pwParamsAesKey: "",
+    pwTokenAesKey: "",
 
     // 字段解密是否随详情页自动执行（默认关闭，仅手动点按钮）
     autoDecryptFields: false,
+  };
+
+  // 旧配置字段 → 新字段。个人端曾用 pwPsnNoPassword / pwTokenPassword，
+  // 现在与单位端统一叫 paramsAesKey / tokenAesKey，读取时自动迁移，避免用户重填。
+  const LEGACY_FIELD_KEY_MAP = {
+    pwPsnNoPassword: "pwParamsAesKey",
+    pwTokenPassword: "pwTokenAesKey",
   };
 
   function getDecryptConfig() {
@@ -972,7 +979,16 @@
       const raw = GM_getValue(DECRYPT_CONFIG_STORAGE_KEY, "");
       if (!raw) return Object.assign({}, DEFAULT_DECRYPT_CONFIG);
       const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
-      return Object.assign({}, DEFAULT_DECRYPT_CONFIG, parsed || {});
+      const merged = Object.assign({}, DEFAULT_DECRYPT_CONFIG, parsed || {});
+      // 旧字段有值、新字段为空时，把旧值迁移过来
+      Object.keys(LEGACY_FIELD_KEY_MAP).forEach((oldKey) => {
+        const newKey = LEGACY_FIELD_KEY_MAP[oldKey];
+        const oldVal = parsed && parsed[oldKey];
+        if (!merged[newKey] && typeof oldVal === "string" && oldVal) {
+          merged[newKey] = oldVal;
+        }
+      });
+      return merged;
     } catch (e) {
       return Object.assign({}, DEFAULT_DECRYPT_CONFIG);
     }
@@ -1819,13 +1835,13 @@
         : null;
     }
     if (envKey === "pwPsnNo") {
-      return c.pwPsnNoPassword
-        ? { kind: "pwPsnNo", key: c.pwPsnNoPassword, iv: "", mode: "ecb-base64", label: "AES.psnNo" }
+      return c.pwParamsAesKey
+        ? { kind: "pwPsnNo", key: c.pwParamsAesKey, iv: "", mode: "ecb-base64", label: "paramsAesKey" }
         : null;
     }
     if (envKey === "pwToken") {
-      return c.pwTokenPassword
-        ? { kind: "pwToken", key: c.pwTokenPassword, iv: "", mode: "ecb-base64", label: "AES.token" }
+      return c.pwTokenAesKey
+        ? { kind: "pwToken", key: c.pwTokenAesKey, iv: "", mode: "ecb-base64", label: "tokenAesKey" }
         : null;
     }
     return null;
@@ -5613,8 +5629,8 @@
     function labelOfSecret(key) {
       if (key === "cwParamsAesKey") return "paramsAesKey（出入参）";
       if (key === "cwTokenAesKey") return "tokenAesKey（令牌）";
-      if (key === "pwTokenPassword") return "AES.token.password";
-      if (key === "pwPsnNoPassword") return "AES.psnNo.password";
+      if (key === "pwParamsAesKey") return "paramsAesKey（出入参）";
+      if (key === "pwTokenAesKey") return "tokenAesKey（令牌）";
       return key;
     }
 
@@ -5646,8 +5662,8 @@
     const pwGrid = document.createElement("div");
     pwGrid.className = "api-key-grid";
     [
-      ["pwTokenPassword", "AES.token.password"],
-      ["pwPsnNoPassword", "AES.psnNo.password"],
+      ["pwParamsAesKey", "AES.psnNo.password"],
+      ["pwTokenAesKey", "AES.token.password"],
     ].forEach(([k, ph]) => {
       pwGrid.appendChild(buildSecretInput(k, ph));
     });
@@ -5723,8 +5739,8 @@
       const fieldKeys = [
         "cwParamsAesKey",
         "cwTokenAesKey",
-        "pwTokenPassword",
-        "pwPsnNoPassword",
+        "pwParamsAesKey",
+        "pwTokenAesKey",
       ];
       for (let i = 0; i < fieldKeys.length; i++) {
         const k = fieldKeys[i];
@@ -5745,8 +5761,8 @@
         autoDecrypt: autoSwitch.getAttribute("aria-checked") === "true",
         cwParamsAesKey: fieldInputs.cwParamsAesKey.value.trim(),
         cwTokenAesKey: fieldInputs.cwTokenAesKey.value.trim(),
-        pwTokenPassword: fieldInputs.pwTokenPassword.value.trim(),
-        pwPsnNoPassword: fieldInputs.pwPsnNoPassword.value.trim(),
+        pwParamsAesKey: fieldInputs.pwParamsAesKey.value.trim(),
+        pwTokenAesKey: fieldInputs.pwTokenAesKey.value.trim(),
       });
       saveDecryptConfig(next);
       // 配置变了：清掉已打开详情的解密缓存并重新解密，
