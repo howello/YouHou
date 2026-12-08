@@ -626,11 +626,7 @@
       if (key === "cwParamsAesKey") return "paramsAesKey（出入参）";
       if (key === "cwTokenAesKey") return "tokenAesKey（令牌）";
       if (key === "pwTokenPassword") return "AES.token.password";
-      if (key === "pwTokenSalt") return "AES.token.salt（IV）";
       if (key === "pwPsnNoPassword") return "AES.psnNo.password";
-      if (key === "pwPsnNoSalt") return "AES.psnNo.salt（IV）";
-      if (key === "pwCertNoPassword") return "AES.certNo.password";
-      if (key === "pwCertNoSalt") return "AES.certNo.salt（IV）";
       return key;
     }
 
@@ -662,12 +658,8 @@
     const pwGrid = document.createElement("div");
     pwGrid.className = "api-key-grid";
     [
-      ["pwTokenPassword", "16 位"],
-      ["pwTokenSalt", "16 位 IV"],
-      ["pwPsnNoPassword", "16 位"],
-      ["pwPsnNoSalt", "16 位 IV"],
-      ["pwCertNoPassword", "16 位"],
-      ["pwCertNoSalt", "16 位 IV"],
+      ["pwTokenPassword", "AES.token.password"],
+      ["pwPsnNoPassword", "AES.psnNo.password"],
     ].forEach(([k, ph]) => {
       pwGrid.appendChild(buildSecretInput(k, ph));
     });
@@ -739,29 +731,18 @@
       GM_setValue("apiMonitorKeywords", newKeywords.join(","));
       monitorKeywords = newKeywords;
 
-      // 字段级密钥：长度必须为 16 / 24 / 32 字节（AES），否则阻止保存
+      // 字段级密钥：两端都是 AES-ECB，只有密钥没有 IV，长度必须为 16 / 24 / 32 字符
       const fieldKeys = [
         "cwParamsAesKey",
         "cwTokenAesKey",
         "pwTokenPassword",
-        "pwTokenSalt",
         "pwPsnNoPassword",
-        "pwPsnNoSalt",
-        "pwCertNoPassword",
-        "pwCertNoSalt",
       ];
       for (let i = 0; i < fieldKeys.length; i++) {
         const k = fieldKeys[i];
         const v = fieldInputs[k] ? fieldInputs[k].value.trim() : "";
         if (!v) continue;
-        if (k.indexOf("Salt") !== -1) {
-          // IV 固定 16 字节（AES-CBC）
-          if (v.length !== 16) {
-            fieldInputs[k].focus();
-            invalidToast("salt / IV 必须为 16 个字符（AES-CBC 固定 16 字节 IV）");
-            return;
-          }
-        } else if ([16, 24, 32].indexOf(v.length) === -1) {
+        if ([16, 24, 32].indexOf(v.length) === -1) {
           fieldInputs[k].focus();
           invalidToast("AES 密钥长度必须为 16 / 24 / 32 个字符");
           return;
@@ -777,11 +758,7 @@
         cwParamsAesKey: fieldInputs.cwParamsAesKey.value.trim(),
         cwTokenAesKey: fieldInputs.cwTokenAesKey.value.trim(),
         pwTokenPassword: fieldInputs.pwTokenPassword.value.trim(),
-        pwTokenSalt: fieldInputs.pwTokenSalt.value.trim(),
         pwPsnNoPassword: fieldInputs.pwPsnNoPassword.value.trim(),
-        pwPsnNoSalt: fieldInputs.pwPsnNoSalt.value.trim(),
-        pwCertNoPassword: fieldInputs.pwCertNoPassword.value.trim(),
-        pwCertNoSalt: fieldInputs.pwCertNoSalt.value.trim(),
       });
       saveDecryptConfig(next);
       // 配置变了：清掉已打开详情的解密缓存并重新解密，

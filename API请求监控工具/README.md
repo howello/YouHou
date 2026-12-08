@@ -255,15 +255,19 @@
      经后缀匹配命中同一组 `tokenAesKey`，Cookie 面板同样可直接解密
      （匹配要求前缀以 `-` `_` `.` 结尾，`fetchaccesstoken` 这类粘连词不会误判）
 
-   **个人端 pw**（`GCMAESUtils.encrypt_HutoolAndAes`）
+   **个人端 pw**（`AuthAspect.recursionDealData`）
 
    | 配置项 | 对应 yml | 用途 |
    |---|---|---|
-   | AES.token.password / salt | `AES.token.*` | token 字段 |
-   | AES.psnNo.password / salt | `AES.psnNo.*` | 人员编号（psnNo） |
-   | AES.certNo.password / salt | `AES.certNo.*` | 证件号码（certNo） |
+   | AES.token.password | `AES.token.password` | accessToken / refreshToken |
+   | AES.psnNo.password | `AES.psnNo.password` | psnNo / empNo 等人员编号字段 |
 
-   - 算法为 AES-128-CBC/PKCS7Padding，key = password、IV = salt，输出 **Hex**
+   - 算法与单位端**完全相同**：`SymmetricCrypto(AES, key)` → **AES-128-ECB/PKCS5Padding + Base64**
+   - 只有一把密钥，**没有 IV**。`AES.*.salt` 在服务端只作 `@Value` 注入、从未被使用
+   - `AES.certNo.*` 同样未用于报文加密；`certNo` / `certno` / `psnCertNo` 属于
+     `needToDesensitizationList`，服务端只做脱敏（`DesensitizedUtil.idCardNum`），不加密
+   - `GCMAESUtils.decrypt_HutoolAndAes`（CBC + password + salt）全项目仅 1 处调用：
+     `CallBaseInfoServiceImpl` 推送到税务系统的单点场景，与接口报文无关
 
    **按 URL 选择密钥（个人 / 单位）**：
 
@@ -275,9 +279,9 @@
    | 当前页面地址含 `hallUnit` | 存储 / Cookie 面板全部用单位密钥 |
    | 都不含 | 按字段名默认那一端优先，失败再用另一端兜底 |
 
-   - 候选密钥按密文形态过滤：Hex 只试 CBC（个人），Base64 只试 ECB（单位），不会无意义地两套都跑
+   - 两端算法一致（ECB + Base64），差别只在密钥，因此**两端都会依次尝试**，不按密文形态排除
    - 每次解密后校验明文是否可读：错误密钥约有 0.6% 概率恰好通过 PKCS7 填充校验，会被这一步拦掉
-   - 字段名 `empNo` / `empId` 在个人端没有独立密钥，统一使用 `AES.psnNo`
+   - 字段名 `empNo` / `empId` / `psnNo` / `psnNoList` / `expertPsnNo` 在个人端统一使用 `AES.psnNo.password`
 
    **使用方式**：
 
@@ -290,7 +294,7 @@
      * 对象值（如 `InsuEmpInfo`）展开后，内部字段逐个显示解密按钮
    - 原文视图（未美化）无法逐字段插入按钮，会提示「检测到 N 个敏感字段，点上方美化」
 
-   > 密钥校验：AES 密钥必须 16 / 24 / 32 字符，CBC 的 salt/IV 必须 16 字符，长度不符会阻止保存。
+   > 密钥校验：AES 密钥必须 16 / 24 / 32 字符，长度不符会阻止保存。
 
 7. **域名监控配置**：
    - 脚本默认在以下域名下运行：
@@ -329,7 +333,20 @@
 
 ### 4. 更新日志
 
-#### v2.15.0 (最新版)
+#### v2.15.3 (最新版)
+- **修正个人端（pw）字段级加密算法**：此前按 CBC + Hex 实现，导致 psnNo / empNo / token 解密一律报
+  「PKCS7 填充无效」。核对服务端 `AuthAspect.recursionDealData` 与 `GCMAESUtils` 源码后确认：
+  * 实际是 `SymmetricCrypto(AES, psnNoPassword.getBytes())` → **AES-128-ECB/PKCS5 + Base64**，
+    与单位端 cw 是同一套算法，只是密钥不同
+  * `AES.*.salt` 在服务端只作 `@Value` 注入、从未使用，报文不带 IV
+  * `AES.certNo.*` 同样未用于报文加密；`certNo` 系列只做脱敏，不做加密
+  * `GCMAESUtils.decrypt_HutoolAndAes`（CBC+salt）仅用于推送税务系统，与接口报文无关
+- **设置面板精简**：个人端只保留 `AES.token.password` / `AES.psnNo.password` 两个输入，
+  移除失效的 salt 与 certNo 配置项
+- **字段规则修正**：psnNo / psnNoList / expertPsnNo / empNo / empId 统一走人员编号密钥；
+  移除 certNo 解密规则，避免把明文身份证号误判为密文
+
+#### v2.15.0
 - **字段级解密按 URL 自动选择个人 / 单位密钥**：
   * 请求 URL 含 `hsa-pss-pw` 用个人密钥，含 `has-pss-cw` 用单位密钥
   * 存储 / Cookie 面板按当前页面 `hallPersonal` / `hallUnit` 判断，全部使用对应一端

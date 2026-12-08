@@ -6,9 +6,14 @@
   //   输出 Base64；字段名大写匹配 needToEncrypt（ACCESSTOKEN/REFRESHTOKEN/EMPID/EMPNO）
   //   accessToken / refreshToken 另用 tokenAesKey
   //
-  // pw（个人端）AuthAspect / GCMAESUtils.encrypt_HutoolAndAes：
-  //   new AES("CBC","PKCS7Padding", password.getBytes(), salt.getBytes())
-  //   输出 Hex；证书号用 certNo 那组，人员编号用 psnNo 那组
+  // pw（个人端）AuthAspect.recursionDealData：
+  //   SymmetricCrypto(AES, psnNoPassword.getBytes()) → AES-128-ECB/PKCS5Padding
+  //   输出 Base64；字段 psnNo/psnno/empNo/empno/psnNoList/expertPsnNo 用 psnNoPassword
+  //   accessToken / refreshToken 用 tokenPassword
+  //
+  //   注意：pw 的 AES.*.salt 在 AuthAspect 里只注入、从未使用，接口报文并不带 IV。
+  //   AESCBC（GCMAESUtils.decrypt_HutoolAndAes）只用于推送税务系统的单点调用，与报文无关。
+  //   certNo/certno/psnCertNo/expertCertNo 属于 needToDesensitization，只是脱敏、不加密。
 
   // 字段名 → 使用哪组密钥（大小写不敏感）
   // suffixes：允许「前缀命名的字段名」，如 Cookie `service-mall-accesstoken`
@@ -35,30 +40,29 @@
     },
     { names: ["empid"], suffixes: ["empid"], env: "cwParams", kind: "empNo", mode: "ecb-base64", label: "EMPID" },
     { names: ["empno"], suffixes: ["empno"], env: "cwParams", kind: "empNo", mode: "ecb-base64", label: "EMPNO" },
-    // pw 风格字段（Hex/CBC）
-    { names: ["certno", "cert_no", "certnumber"], suffixes: ["certno"], env: "pwCertNo", kind: "certNo", mode: "cbc-hex", label: "证件号码" },
-    { names: ["psnno", "psn_no", "psnnumber"], suffixes: ["psnno"], env: "pwPsnNo", kind: "psnNo", mode: "cbc-hex", label: "人员编号" },
-    // pw 的 AES.token：字段名就叫 token（且必须是 Hex 形态才可解，见 isFieldDecryptable）
-    // 不做后缀匹配，避免把 xxxToken 之类的其它令牌误当成 pw token。
-    { names: ["token"], env: "pwToken", kind: "token", mode: "cbc-hex", label: "token" },
+    // 人员编号：两端都是 AES-ECB + Base64（pw 用 AES.psnNo.password，无 IV）
+    { names: ["psnno", "psn_no", "psnnumber"], suffixes: ["psnno"], env: "cwParams", kind: "psnNo", mode: "ecb-base64", label: "人员编号" },
+    { names: ["psnnolist"], suffixes: ["psnnolist"], env: "cwParams", kind: "psnNo", mode: "ecb-base64", label: "psnNoList" },
+    { names: ["expertpsnno"], suffixes: ["expertpsnno"], env: "cwParams", kind: "psnNo", mode: "ecb-base64", label: "expertPsnNo" },
+    // 个人端 token 字段（AES.token.password，同样是 ECB + Base64）
+    { names: ["token"], env: "cwToken", kind: "token", mode: "ecb-base64", label: "token" },
+    // certNo 系列：服务端只做脱敏（DesensitizedUtil.idCardNum），不加密明文，
+    // 因此不给它挂解密规则，避免把身份证号当作密文误判。
   ];
 
-  // 每组密钥属于哪一端、输出什么形态
+  // 每组密钥属于哪一端、输出什么形态（两端都是 ECB + Base64）
   const FIELD_ENV_META = {
     cwToken: { family: "unit", mode: "ecb-base64" },
     cwParams: { family: "unit", mode: "ecb-base64" },
-    pwToken: { family: "personal", mode: "cbc-hex" },
-    pwPsnNo: { family: "personal", mode: "cbc-hex" },
-    pwCertNo: { family: "personal", mode: "cbc-hex" },
+    pwToken: { family: "personal", mode: "ecb-base64" },
+    pwPsnNo: { family: "personal", mode: "ecb-base64" },
   };
 
-  // 字段语义 → 两端的对应密钥组
-  // 个人端没有单独的 empNo 密钥，人员编号类统一走 AES.psnNo
+  // 字段语义 → 两端的对应密钥组（个人端只有 token / psnNo 两组）
   const FIELD_KIND_ENVS = {
     token: { unit: "cwToken", personal: "pwToken" },
     empNo: { unit: "cwParams", personal: "pwPsnNo" },
     psnNo: { unit: "cwParams", personal: "pwPsnNo" },
-    certNo: { unit: "cwParams", personal: "pwCertNo" },
   };
 
   /**
@@ -86,21 +90,17 @@
     }
   }
 
-  // 是否「看起来像密文」：Hex（个人 CBC 输出）或标准 Base64（单位 ECB 输出）
-  // 只用于决定要不要显示解密按钮，不再用它排除某一端的密钥——
-  // 实际用哪一端由解密时依次尝试决定。
+  // 是否「看起来像密文」：标准 Base64（两端都是 ECB + Base64 输出）
+  // 只用于决定要不要显示解密按钮，不影响用哪把密钥。
   function looksLikeCipherText(value) {
     const text = String(value == null ? "" : value).trim();
-    if (text.length < 8) return false;
-    // 个人端 CBC：十六进制、整分组（16 字节 = 32 个 hex 字符）
-    if (text.length >= 32 && text.length % 32 === 0 && /^[0-9a-fA-F]+$/.test(text)) {
-      return true;
-    }
-    // 单位端 ECB：标准 Base64
-    if (text.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(text)) {
-      return true;
-    }
-    return false;
+    // 密文至少一个分组，Base64 后最少也要 20 个字符
+    if (text.length < 20) return false;
+    if (text.length % 4 !== 0) return false;
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(text)) return false;
+    // 纯小写长单词串更像普通文本，不挂解密按钮
+    if (!/[A-Z0-9+/=]/.test(text)) return false;
+    return true;
   }
 
   // 解密结果合理性校验：错误密钥约有 0.6% 概率恰好通过 PKCS7 校验，
@@ -116,7 +116,7 @@
     return true;
   }
 
-  // 从配置里取出某组密钥
+  // 从配置里取出某组密钥（两端统一 AES-ECB/PKCS5 + Base64，无 IV）
   function getFieldKeySet(envKey) {
     const c = getDecryptConfig();
     if (envKey === "cwToken") {
@@ -129,37 +129,14 @@
         ? { kind: "cwParams", key: c.cwParamsAesKey, iv: "", mode: "ecb-base64", label: "paramsAesKey" }
         : null;
     }
-    if (envKey === "pwCertNo") {
-      return c.pwCertNoPassword && c.pwCertNoSalt
-        ? {
-            kind: "pwCertNo",
-            key: c.pwCertNoPassword,
-            iv: c.pwCertNoSalt,
-            mode: "cbc-hex",
-            label: "AES.certNo",
-          }
-        : null;
-    }
     if (envKey === "pwPsnNo") {
-      return c.pwPsnNoPassword && c.pwPsnNoSalt
-        ? {
-            kind: "pwPsnNo",
-            key: c.pwPsnNoPassword,
-            iv: c.pwPsnNoSalt,
-            mode: "cbc-hex",
-            label: "AES.psnNo",
-          }
+      return c.pwPsnNoPassword
+        ? { kind: "pwPsnNo", key: c.pwPsnNoPassword, iv: "", mode: "ecb-base64", label: "AES.psnNo" }
         : null;
     }
     if (envKey === "pwToken") {
-      return c.pwTokenPassword && c.pwTokenSalt
-        ? {
-            kind: "pwToken",
-            key: c.pwTokenPassword,
-            iv: c.pwTokenSalt,
-            mode: "cbc-hex",
-            label: "AES.token",
-          }
+      return c.pwTokenPassword
+        ? { kind: "pwToken", key: c.pwTokenPassword, iv: "", mode: "ecb-base64", label: "AES.token" }
         : null;
     }
     return null;

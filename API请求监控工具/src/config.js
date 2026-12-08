@@ -21,16 +21,12 @@
     cwTokenAesKey: "",
     cwEncFields: "ACCESSTOKEN,REFRESHTOKEN,EMPID,EMPNO",
 
-    // pw（个人端）：AES-128-CBC/PKCS7Padding + Hex，key=password iv=salt
-    //   AES.token  : token 字段
-    //   AES.psnNo  : 人员编号
-    //   AES.certNo : 证件号码
+    // pw（个人端）：AES-128-ECB/PKCS5Padding + Base64（与 cw 同算法，只是密钥不同）
+    //   AES.token.password : accessToken / refreshToken
+    //   AES.psnNo.password : psnNo / empNo 等人员编号字段
+    //   注：AES.*.salt 在服务端只注入、从未使用；certNo 只脱敏不加密
     pwTokenPassword: "",
-    pwTokenSalt: "",
     pwPsnNoPassword: "",
-    pwPsnNoSalt: "",
-    pwCertNoPassword: "",
-    pwCertNoSalt: "",
 
     // 字段解密是否随详情页自动执行（默认关闭，仅手动点按钮）
     autoDecryptFields: false,
