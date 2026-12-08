@@ -1779,20 +1779,21 @@
     }
   }
 
-  // 密文形态：Hex（CBC）与 Base64（ECB）都可能命中，返回二者集合
-  function detectCipherShapes(value) {
+  // 是否「看起来像密文」：Hex（个人 CBC 输出）或标准 Base64（单位 ECB 输出）
+  // 只用于决定要不要显示解密按钮，不再用它排除某一端的密钥——
+  // 实际用哪一端由解密时依次尝试决定。
+  function looksLikeCipherText(value) {
     const text = String(value == null ? "" : value).trim();
-    const shapes = [];
-    if (!text) return shapes;
+    if (text.length < 8) return false;
     // 个人端 CBC：十六进制、整分组（16 字节 = 32 个 hex 字符）
     if (text.length >= 32 && text.length % 32 === 0 && /^[0-9a-fA-F]+$/.test(text)) {
-      shapes.push("cbc-hex");
+      return true;
     }
     // 单位端 ECB：标准 Base64
-    if (text.length >= 8 && text.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(text)) {
-      shapes.push("ecb-base64");
+    if (text.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(text)) {
+      return true;
     }
-    return shapes;
+    return false;
   }
 
   // 解密结果合理性校验：错误密钥约有 0.6% 概率恰好通过 PKCS7 校验，
@@ -1858,17 +1859,15 @@
   }
 
   /**
-   * 按 URL 上下文为某个字段排出候选密钥（去重、按优先级）。
-   * context 为 personal / unit / null：
-   *   - 指定了上下文：同端同语义密钥优先，另一端的同语义密钥兜底
-   *   - 没有上下文：字段名默认那一端优先，另一端兜底
-   * 同时按密文形态过滤：Hex 形态不试 ECB 密钥，Base64 形态不试 CBC 密钥。
+   * 为某个字段排出候选密钥（去重、按尝试顺序）。
+   * 两端都会参与：URL/页面能判断出上下文时，对应那一端优先，另一端兜底；
+   * 判断不出时按字段名默认那一端优先，另一端兜底。
+   * 不再按密文形态排除某一端 —— 形态判断可能误判，依次尝试更可靠。
    */
   function getFieldKeyCandidates(fieldName, value, contextUrl) {
     const rule = matchFieldRule(fieldName);
     if (!rule) return [];
     const ctx = detectFieldContext(contextUrl);
-    const shapes = detectCipherShapes(value);
     const kindEnvs = FIELD_KIND_ENVS[rule.kind] || { unit: rule.env, personal: rule.env };
     const defaultFamily = FIELD_ENV_META[rule.env] ? FIELD_ENV_META[rule.env].family : "unit";
 
@@ -1883,9 +1882,6 @@
     order.forEach((envKey) => {
       if (!envKey || seen[envKey]) return;
       seen[envKey] = true;
-      const meta = FIELD_ENV_META[envKey];
-      // 形态不匹配的直接跳过，避免无意义的解密尝试
-      if (shapes.length && meta && shapes.indexOf(meta.mode) === -1) return;
       const keys = getFieldKeySet(envKey);
       if (keys) out.push(keys);
     });
@@ -1919,14 +1915,13 @@
   }
 
   // 该字段是否「可能」加密（用于决定是否显示解密按钮）
-  // 除字段名外还按密文形态过滤，避免给普通明文误加按钮：
-  //   cbc-hex    → 必须是偶数长度纯十六进制（且长度 ≥ 32，即至少 2 个分组）
-  //   ecb-base64 → 必须是 4 的倍数的标准 Base64
-  // contextUrl：请求 URL（详情页）或页面地址（存储面板），用于决定候选密钥
+  // 字段名命中 + 值看起来像密文 + 至少配置了一端的密钥
+  // contextUrl：请求 URL（详情页）或页面地址（存储面板），用于决定尝试顺序
   function isFieldDecryptable(fieldName, value, contextUrl) {
     if (typeof value !== "string" || value.length < 8) return false;
     const rule = matchFieldRule(fieldName);
     if (!rule) return false;
+    if (!looksLikeCipherText(value)) return false;
     const candidates = getFieldKeyCandidates(fieldName, value, contextUrl);
     return candidates.length > 0;
   }
@@ -5119,6 +5114,10 @@
         }
         .api-settings-field .key-toggle:hover { color: #1565c0; }
         .api-settings-field textarea:focus { border-color: #2196F3; background: #fff; box-shadow: 0 0 0 3px rgba(33,150,243,.14); }
+        /* 暗色模式：注意力焦点底色跟随深色主题 */
+        @media (prefers-color-scheme: dark) {
+          .api-settings-field textarea:focus { background: #0b1220; }
+        }
         .api-settings-key-status {
           margin-top: 6px; font-size: 11.5px; line-height: 1.5; color: #7b8794;
         }
@@ -5280,6 +5279,12 @@
           .api-key-textarea { background: #0f172a; border-color: #334155; color: #e2e8f0; }
           .api-field-input { background: #0f172a; border-color: #334155; color: #e2e8f0; }
           .api-field-input:focus { background: #0b1220; }
+          /* 暗色下遮罩必须用浅色描边，否则深色底上完全看不见 */
+          .api-key-textarea.is-masked,
+          .api-field-input.is-masked {
+            color: transparent !important;
+            text-shadow: 0 0 7px rgba(226, 232, 240, .7);
+          }
           .api-key-pair { color: #94a3b8; }
           .api-settings-foot { background: #16233a; border-top-color: #334155; }
           .api-settings-btn.ghost { background: #27364a; border-color: #3b4a61; color: #cbd5e1; }
@@ -5443,11 +5448,13 @@
 
         let masked = true;
         const applyMask = () => {
-          input.classList.toggle("is-masked", masked);
+          // 空值没有可隐藏的内容，保持占位符正常显示
+          input.classList.toggle("is-masked", masked && !!input.value.trim());
           toggle.textContent = masked ? "显示" : "隐藏";
           toggle.setAttribute("aria-label", masked ? "显示密钥" : "隐藏密钥");
         };
         applyMask();
+        input.addEventListener("input", applyMask);
         toggle.onclick = () => {
           masked = !masked;
           applyMask();
@@ -5486,14 +5493,14 @@
         };
 
         input.addEventListener("input", validate);
+        // 焦点样式交给 CSS（textare:focus 规则已覆盖明暗两套），
+        // 这里不要再写内联 background，否则暗色模式会被浅色内联值覆盖成白底
         input.addEventListener("focus", () => {
           input.style.borderColor = "#2196F3";
-          input.style.background = "#fff";
           input.style.boxShadow = "0 0 0 3px rgba(33,150,243,.14)";
         });
         input.addEventListener("blur", () => {
-          input.style.borderColor = "#d8e0ea";
-          input.style.background = "#fbfdff";
+          input.style.borderColor = "";
           input.style.boxShadow = "none";
         });
 

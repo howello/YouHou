@@ -99,6 +99,10 @@
         }
         .api-settings-field .key-toggle:hover { color: #1565c0; }
         .api-settings-field textarea:focus { border-color: #2196F3; background: #fff; box-shadow: 0 0 0 3px rgba(33,150,243,.14); }
+        /* 暗色模式：注意力焦点底色跟随深色主题 */
+        @media (prefers-color-scheme: dark) {
+          .api-settings-field textarea:focus { background: #0b1220; }
+        }
         .api-settings-key-status {
           margin-top: 6px; font-size: 11.5px; line-height: 1.5; color: #7b8794;
         }
@@ -260,6 +264,12 @@
           .api-key-textarea { background: #0f172a; border-color: #334155; color: #e2e8f0; }
           .api-field-input { background: #0f172a; border-color: #334155; color: #e2e8f0; }
           .api-field-input:focus { background: #0b1220; }
+          /* 暗色下遮罩必须用浅色描边，否则深色底上完全看不见 */
+          .api-key-textarea.is-masked,
+          .api-field-input.is-masked {
+            color: transparent !important;
+            text-shadow: 0 0 7px rgba(226, 232, 240, .7);
+          }
           .api-key-pair { color: #94a3b8; }
           .api-settings-foot { background: #16233a; border-top-color: #334155; }
           .api-settings-btn.ghost { background: #27364a; border-color: #3b4a61; color: #cbd5e1; }
@@ -423,11 +433,13 @@
 
         let masked = true;
         const applyMask = () => {
-          input.classList.toggle("is-masked", masked);
+          // 空值没有可隐藏的内容，保持占位符正常显示
+          input.classList.toggle("is-masked", masked && !!input.value.trim());
           toggle.textContent = masked ? "显示" : "隐藏";
           toggle.setAttribute("aria-label", masked ? "显示密钥" : "隐藏密钥");
         };
         applyMask();
+        input.addEventListener("input", applyMask);
         toggle.onclick = () => {
           masked = !masked;
           applyMask();
@@ -466,14 +478,14 @@
         };
 
         input.addEventListener("input", validate);
+        // 焦点样式交给 CSS（textare:focus 规则已覆盖明暗两套），
+        // 这里不要再写内联 background，否则暗色模式会被浅色内联值覆盖成白底
         input.addEventListener("focus", () => {
           input.style.borderColor = "#2196F3";
-          input.style.background = "#fff";
           input.style.boxShadow = "0 0 0 3px rgba(33,150,243,.14)";
         });
         input.addEventListener("blur", () => {
-          input.style.borderColor = "#d8e0ea";
-          input.style.background = "#fbfdff";
+          input.style.borderColor = "";
           input.style.boxShadow = "none";
         });
 

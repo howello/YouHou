@@ -86,20 +86,21 @@
     }
   }
 
-  // 密文形态：Hex（CBC）与 Base64（ECB）都可能命中，返回二者集合
-  function detectCipherShapes(value) {
+  // 是否「看起来像密文」：Hex（个人 CBC 输出）或标准 Base64（单位 ECB 输出）
+  // 只用于决定要不要显示解密按钮，不再用它排除某一端的密钥——
+  // 实际用哪一端由解密时依次尝试决定。
+  function looksLikeCipherText(value) {
     const text = String(value == null ? "" : value).trim();
-    const shapes = [];
-    if (!text) return shapes;
+    if (text.length < 8) return false;
     // 个人端 CBC：十六进制、整分组（16 字节 = 32 个 hex 字符）
     if (text.length >= 32 && text.length % 32 === 0 && /^[0-9a-fA-F]+$/.test(text)) {
-      shapes.push("cbc-hex");
+      return true;
     }
     // 单位端 ECB：标准 Base64
-    if (text.length >= 8 && text.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(text)) {
-      shapes.push("ecb-base64");
+    if (text.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(text)) {
+      return true;
     }
-    return shapes;
+    return false;
   }
 
   // 解密结果合理性校验：错误密钥约有 0.6% 概率恰好通过 PKCS7 校验，
@@ -165,17 +166,15 @@
   }
 
   /**
-   * 按 URL 上下文为某个字段排出候选密钥（去重、按优先级）。
-   * context 为 personal / unit / null：
-   *   - 指定了上下文：同端同语义密钥优先，另一端的同语义密钥兜底
-   *   - 没有上下文：字段名默认那一端优先，另一端兜底
-   * 同时按密文形态过滤：Hex 形态不试 ECB 密钥，Base64 形态不试 CBC 密钥。
+   * 为某个字段排出候选密钥（去重、按尝试顺序）。
+   * 两端都会参与：URL/页面能判断出上下文时，对应那一端优先，另一端兜底；
+   * 判断不出时按字段名默认那一端优先，另一端兜底。
+   * 不再按密文形态排除某一端 —— 形态判断可能误判，依次尝试更可靠。
    */
   function getFieldKeyCandidates(fieldName, value, contextUrl) {
     const rule = matchFieldRule(fieldName);
     if (!rule) return [];
     const ctx = detectFieldContext(contextUrl);
-    const shapes = detectCipherShapes(value);
     const kindEnvs = FIELD_KIND_ENVS[rule.kind] || { unit: rule.env, personal: rule.env };
     const defaultFamily = FIELD_ENV_META[rule.env] ? FIELD_ENV_META[rule.env].family : "unit";
 
@@ -190,9 +189,6 @@
     order.forEach((envKey) => {
       if (!envKey || seen[envKey]) return;
       seen[envKey] = true;
-      const meta = FIELD_ENV_META[envKey];
-      // 形态不匹配的直接跳过，避免无意义的解密尝试
-      if (shapes.length && meta && shapes.indexOf(meta.mode) === -1) return;
       const keys = getFieldKeySet(envKey);
       if (keys) out.push(keys);
     });
@@ -226,14 +222,13 @@
   }
 
   // 该字段是否「可能」加密（用于决定是否显示解密按钮）
-  // 除字段名外还按密文形态过滤，避免给普通明文误加按钮：
-  //   cbc-hex    → 必须是偶数长度纯十六进制（且长度 ≥ 32，即至少 2 个分组）
-  //   ecb-base64 → 必须是 4 的倍数的标准 Base64
-  // contextUrl：请求 URL（详情页）或页面地址（存储面板），用于决定候选密钥
+  // 字段名命中 + 值看起来像密文 + 至少配置了一端的密钥
+  // contextUrl：请求 URL（详情页）或页面地址（存储面板），用于决定尝试顺序
   function isFieldDecryptable(fieldName, value, contextUrl) {
     if (typeof value !== "string" || value.length < 8) return false;
     const rule = matchFieldRule(fieldName);
     if (!rule) return false;
+    if (!looksLikeCipherText(value)) return false;
     const candidates = getFieldKeyCandidates(fieldName, value, contextUrl);
     return candidates.length > 0;
   }
